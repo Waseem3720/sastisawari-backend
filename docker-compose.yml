@@ -1,0 +1,209 @@
+services:
+  # =========================================================================
+  # 1. PostgreSQL Database with PostGIS Extension (Shared Spatial Database)
+  # =========================================================================
+  postgres:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: sastisawari-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/01-init-db.sh:ro
+      - ./identity-service/database/schema.sql:/schemas/identity-schema.sql:ro
+      - ./ride-service/database/schema.sql:/schemas/ride-schema.sql:ro
+      - ./location-service/database/schema.sql:/schemas/location-schema.sql:ro
+      - ./payment-service/database/schema.sql:/schemas/payment-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - sastisawari-network
+
+  # =========================================================================
+  # 2. Identity Service (Port 5001) - Auth, Dual-Role, KYC, MLM, RBAC
+  # =========================================================================
+  identity-service:
+    build:
+      context: ./identity-service
+      dockerfile: Dockerfile
+    container_name: sastisawari-identity
+    restart: unless-stopped
+    ports:
+      - "5001:5001"
+    environment:
+      PORT: 5001
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_identity_db
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: sastisawari_identity_db
+      PAYMENT_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_payment_db
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRES: ${JWT_EXPIRES}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
+      ADMIN_JWT_EXPIRES: ${ADMIN_JWT_EXPIRES}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sastisawari-network
+
+  # =========================================================================
+  # 3. Ride Service (Port 5002) - 5 Verticals, inDrive Bidding, Dispatch
+  # =========================================================================
+  ride-service:
+    build:
+      context: ./ride-service
+      dockerfile: Dockerfile
+    container_name: sastisawari-ride
+    restart: unless-stopped
+    ports:
+      - "5002:5002"
+    environment:
+      PORT: 5002
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_ride_db
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: sastisawari_ride_db
+      IDENTITY_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_identity_db
+      PAYMENT_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_payment_db
+      JWT_SECRET: ${JWT_SECRET}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5002/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sastisawari-network
+
+  # =========================================================================
+  # 4. Location & Comm Service (Port 5003) - PostGIS Radar, SOS, Chat, Call
+  # =========================================================================
+  location-service:
+    build:
+      context: ./location-service
+      dockerfile: Dockerfile
+    container_name: sastisawari-location
+    restart: unless-stopped
+    ports:
+      - "5003:5003"
+    environment:
+      PORT: 5003
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_location_comm_db
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: sastisawari_location_comm_db
+      JWT_SECRET: ${JWT_SECRET}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5003/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sastisawari-network
+
+  # =========================================================================
+  # 5. Payment Service (Port 5004) - Ledger, Top-ups, Subscriptions, MLM
+  # =========================================================================
+  payment-service:
+    build:
+      context: ./payment-service
+      dockerfile: Dockerfile
+    container_name: sastisawari-payment
+    restart: unless-stopped
+    ports:
+      - "5004:5004"
+    environment:
+      PORT: 5004
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_payment_db
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: sastisawari_payment_db
+      JWT_SECRET: ${JWT_SECRET}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5004/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sastisawari-network
+
+  # =========================================================================
+  # 6. Central API Gateway (Port 5000) - Reverse Proxy, Rate Limiter, CORS
+  # =========================================================================
+  api-gateway:
+    build:
+      context: ./api-gateway
+      dockerfile: Dockerfile
+    container_name: sastisawari-gateway
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      PORT: 5000
+      IDENTITY_SERVICE_URL: http://identity-service:5001
+      RIDE_SERVICE_URL: http://ride-service:5002
+      LOCATION_SERVICE_URL: http://location-service:5003
+      PAYMENT_SERVICE_URL: http://payment-service:5004
+      JWT_SECRET: ${JWT_SECRET}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
+      GATEWAY_JWT_VERIFY: ${GATEWAY_JWT_VERIFY}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      identity-service:
+        condition: service_healthy
+      ride-service:
+        condition: service_healthy
+      location-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+    networks:
+      - sastisawari-network
+
+# ===========================================================================
+# Volumes & Networks
+# ===========================================================================
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  sastisawari-network:
+    driver: bridge

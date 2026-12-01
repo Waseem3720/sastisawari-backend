@@ -1,0 +1,19 @@
+const express = require("express");
+const router = express.Router();
+const AdminRideController = require("../controllers/admin.controller");
+const { adminAuthMiddleware } = require("../middleware/auth.middleware");
+
+// Admin Booking Dispatches & History
+router.get("/admin/bookings", adminAuthMiddleware, AdminRideController.listBookings);
+router.get("/admin/bookings/detail/:orderId", adminAuthMiddleware, AdminRideController.getBookingDetail);
+router.post("/admin/bookings/:id/override-status", adminAuthMiddleware, AdminRideController.overrideStatus);
+
+// Master Catalogs & Zones
+router.get("/admin/rental-packages", adminAuthMiddleware, AdminRideController.getRentalPackages);
+router.get("/admin/zones", adminAuthMiddleware, AdminRideController.getZones);
+
+// Support Desk & Dispute Tickets
+router.get("/admin/support/tickets", adminAuthMiddleware, AdminRideController.listAllTickets);
+router.put("/admin/support/tickets/:id/status", adminAuthMiddleware, AdminRideController.updateTicketStatus);
+
+module.exports = router;

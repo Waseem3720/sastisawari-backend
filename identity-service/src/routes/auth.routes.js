@@ -1,0 +1,14 @@
+const express = require("express");
+const router = express.Router();
+const AuthController = require("../controllers/auth.controller");
+const authMiddleware = require("../middleware/auth.middleware");
+
+// Public Auth Endpoints
+router.post("/auth/request-otp", AuthController.requestOTP);
+router.post("/auth/verify-otp", AuthController.verifyOTP);
+
+// Protected User State Endpoints
+router.get("/users/me", authMiddleware, AuthController.getMe);
+router.post("/users/switch-role", authMiddleware, AuthController.switchRole);
+
+module.exports = router;

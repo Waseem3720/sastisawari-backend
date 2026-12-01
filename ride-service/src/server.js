@@ -1,0 +1,75 @@
+const express = require("express");
+const cors = require("cors");
+require("dotenv").config();
+
+const db = require("./config/db");
+const rideRoutes = require("./routes/ride.routes");
+const offerRoutes = require("./routes/offer.routes");
+const supportRoutes = require("./routes/support.routes");
+const adminRoutes = require("./routes/admin.routes");
+const dashboardRoutes = require("./routes/dashboard.routes");
+const errorHandler = require("./middleware/error.middleware");
+
+const PORT = parseInt(process.env.PORT, 10);
+if (!Number.isInteger(PORT) || PORT <= 0) {
+    throw new Error("PORT must be configured as a valid positive integer in environment variables");
+}
+
+const app = express();
+
+// Standard Middleware
+app.use(cors());
+app.use(express.json());
+
+// Service Health Probe
+app.get("/health", async (req, res) => {
+    try {
+        await db.query("SELECT 1");
+        res.json({
+            service: "sastisawari-ride-service",
+            status: "UP",
+            database: "UP",
+            timestamp: new Date().toISOString()
+        });
+    } catch (err) {
+        res.status(503).json({
+            service: "sastisawari-ride-service",
+            status: "DOWN",
+            database: "DOWN",
+            error: err.message,
+            timestamp: new Date().toISOString()
+        });
+    }
+});
+
+// Mount Routes with API Version Prefix
+const API_PREFIX = "/api/v1";
+app.use(API_PREFIX, rideRoutes);
+app.use(API_PREFIX, offerRoutes);
+app.use(API_PREFIX, supportRoutes);
+app.use(API_PREFIX, adminRoutes);
+app.use(API_PREFIX, dashboardRoutes);
+
+// Global Error Handler Middleware
+app.use(errorHandler);
+
+const server = app.listen(PORT, () => {
+    console.log(`Ride Service running on port ${PORT}`);
+});
+
+function shutdown(signal) {
+    console.log(`Received ${signal}, shutting down Ride Service...`);
+    server.close(async () => {
+        try {
+            await db.pool.end();
+        } catch (err) {
+            console.error("Error closing PostgreSQL pool:", err.message);
+        }
+        process.exit(0);
+    });
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
+module.exports = app;

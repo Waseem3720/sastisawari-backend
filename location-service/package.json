@@ -1,0 +1,18 @@
+{
+  "name": "sastisawari-location-service",
+  "version": "1.0.0",
+  "description": "Location, PostGIS Telematics, In-App Chat, SOS & Communications Service for SastiSawari",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.13.1",
+    "socket.io": "^4.8.1"
+  }
+}

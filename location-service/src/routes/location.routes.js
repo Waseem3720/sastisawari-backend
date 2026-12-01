@@ -1,0 +1,11 @@
+const express = require("express");
+const router = express.Router();
+const LocationController = require("../controllers/location.controller");
+const { authMiddleware } = require("../middleware/auth.middleware");
+
+// Driver GPS Telematics Ping & Nearby Discovery
+router.post("/location/ping", authMiddleware, LocationController.pingLocation);
+router.get("/location/nearby-drivers", authMiddleware, LocationController.getNearbyDrivers);
+router.get("/location/breadcrumbs/:rideId", authMiddleware, LocationController.getBreadcrumbs);
+
+module.exports = router;

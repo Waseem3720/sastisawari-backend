@@ -1,0 +1,45 @@
+const jwt = require("jsonwebtoken");
+const config = require("../config/config");
+
+const PUBLIC_PREFIXES = [
+    "/health",
+    "/socket.io",
+    "/api/v1/auth/request-otp",
+    "/api/v1/auth/verify-otp",
+    "/api/v1/admin/auth/login",
+    "/api/v1/vehicles",
+    "/api/v1/content"
+];
+
+function isPublicPath(path) {
+    return PUBLIC_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+}
+
+function gatewayJwtVerify(req, res, next) {
+    const mode = config.auth.gatewayJwtVerify;
+    if (mode === "off") return next();
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader) {
+        if (mode === "required" && !isPublicPath(req.path)) {
+            return res.status(401).json({ success: false, message: "Authorization token is required" });
+        }
+        return next();
+    }
+
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : authHeader;
+    const isAdminRoute = req.path.startsWith("/api/v1/admin");
+    const secret = isAdminRoute ? config.auth.adminJwtSecret : config.auth.jwtSecret;
+
+    try {
+        req.verifiedToken = jwt.verify(token, secret);
+        return next();
+    } catch {
+        return res.status(401).json({
+            success: false,
+            message: isAdminRoute ? "Invalid or expired admin session" : "Invalid or expired token"
+        });
+    }
+}
+
+module.exports = gatewayJwtVerify;

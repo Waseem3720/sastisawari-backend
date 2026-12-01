@@ -1,0 +1,352 @@
+const express = require("express");
+const router = express.Router();
+const { Pool } = require("pg");
+const db = require("../config/db");
+const { adminAuthMiddleware } = require("../middleware/auth.middleware");
+const { success, error } = require("../utils/response");
+const { randomUUID } = require("crypto");
+
+// Cross-service read-only pools (dashboard aggregation ke liye).
+if (!process.env.IDENTITY_DATABASE_URL || !process.env.PAYMENT_DATABASE_URL) {
+    throw new Error("IDENTITY_DATABASE_URL and PAYMENT_DATABASE_URL must be configured in environment variables");
+}
+
+function auxPool(connectionString, label) {
+    const aux = new Pool({
+        connectionString,
+        ...(connectionString.includes("sslmode=require") && { ssl: { rejectUnauthorized: false } }),
+        max: 5,
+        connectionTimeoutMillis: 2000
+    });
+    aux.on("error", (err) => {
+        console.error(`Unexpected error on idle ${label} client`, err);
+    });
+    return aux;
+}
+const identityDb = auxPool(process.env.IDENTITY_DATABASE_URL, "identityDb");
+const paymentDb = auxPool(process.env.PAYMENT_DATABASE_URL, "paymentDb");
+
+// Dashboard resources jo ride-service ke paas hain.
+const GENERIC = ["services", "offers", "dispatch/users", "rental/packages", "zones/zone", "zones/surge"];
+
+(async () => {
+    try {
+        await db.query(`CREATE TABLE IF NOT EXISTS dashboard_resources (
+            id UUID PRIMARY KEY,
+            resource_type VARCHAR(80) NOT NULL,
+            data JSONB NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`);
+        await db.query("CREATE INDEX IF NOT EXISTS idx_dashboard_resources_type ON dashboard_resources(resource_type)");
+        await db.query(`CREATE TABLE IF NOT EXISTS ride_settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            offer_timeout_seconds INT NOT NULL,
+            search_timer_seconds INT NOT NULL,
+            updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+        )`);
+    } catch (err) {
+        console.error("Dashboard tables init failed:", err.message);
+    }
+})();
+
+async function listResource(type) {
+    const res = await db.query(
+        "SELECT data FROM dashboard_resources WHERE resource_type = $1 ORDER BY created_at ASC",
+        [type]
+    );
+    return res.rows.map((row) => row.data);
+}
+
+async function createResource(type, data) {
+    const item = { ...data, id: data.id || randomUUID() };
+    await db.query(
+        "INSERT INTO dashboard_resources (id, resource_type, data) VALUES ($1, $2, $3)",
+        [item.id, type, item]
+    );
+    return item;
+}
+
+async function updateResource(type, id, data) {
+    const res = await db.query(
+        `UPDATE dashboard_resources SET data = data || $3::jsonb
+         WHERE resource_type = $1 AND id = $2 RETURNING data`,
+        [type, id, data]
+    );
+    return res.rows[0] ? res.rows[0].data : null;
+}
+
+async function deleteResource(type, id) {
+    const res = await db.query(
+        "DELETE FROM dashboard_resources WHERE resource_type = $1 AND id = $2 RETURNING id",
+        [type, id]
+    );
+    return Boolean(res.rows[0]);
+}
+
+GENERIC.forEach((type) => {
+    router.get(`/admin/${type}`, adminAuthMiddleware, async (req, res) => {
+        try {
+            return success(res, "Records retrieved", await listResource(type));
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    });
+    router.post(`/admin/${type}`, adminAuthMiddleware, async (req, res) => {
+        try {
+            return success(res, "Record created", await createResource(type, req.body || {}), 201);
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    });
+    router.put(`/admin/${type}/:id`, adminAuthMiddleware, async (req, res) => {
+        try {
+            const updated = await updateResource(type, req.params.id, req.body || {});
+            if (!updated) return error(res, "Record not found", 404);
+            return success(res, "Record updated", updated);
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    });
+    router.delete(`/admin/${type}/:id`, adminAuthMiddleware, async (req, res) => {
+        try {
+            if (!(await deleteResource(type, req.params.id))) return error(res, "Record not found", 404);
+            return success(res, "Record deleted");
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    });
+});
+
+// GET /api/v1/admin/dashboard/stats
+router.get("/admin/dashboard/stats", adminAuthMiddleware, async (req, res) => {
+    try {
+        const rides = (await db.query(
+            `SELECT count(*)::int AS total,
+                    count(*) FILTER (WHERE status = 'completed')::int AS completed,
+                    count(*) FILTER (WHERE status = 'ongoing')::int AS ongoing,
+                    coalesce(sum(agreed_fare) FILTER (WHERE status = 'completed'), 0) AS earnings
+             FROM rides`
+        )).rows[0];
+
+        let drivers = 0;
+        let customers = 0;
+        try {
+            drivers = (await identityDb.query("SELECT count(*)::int AS c FROM driver_profiles")).rows[0].c;
+            customers = (await identityDb.query("SELECT count(*)::int AS c FROM users WHERE primary_role = 'passenger'")).rows[0].c;
+        } catch { /* identity DB reachable na ho to 0 */ }
+
+        let reserves = 0;
+        try {
+            reserves = (await paymentDb.query("SELECT coalesce(sum(current_balance), 0) AS s FROM wallets")).rows[0].s;
+        } catch { /* payment DB reachable na ho to 0 */ }
+
+        const money = (n) => `Rs ${Number(n || 0).toLocaleString()}`;
+
+        return success(res, "Dashboard stats retrieved", [
+            { id: "total-bookings", label: "Total Bookings", value: String(rides.total), icon: "bookings", to: "/booking-history/cab" },
+            { id: "total-drivers", label: "Active Drivers", value: String(drivers), icon: "drivers", to: "/drivers/all" },
+            { id: "total-customers", label: "Total Customers", value: String(customers), icon: "customers", to: "/customers" },
+            { id: "platform-earnings", label: "Platform Earnings", value: money(rides.earnings), icon: "earnings", to: "/booking-history/cab" },
+            { id: "wallet-reserves", label: "Wallet Reserves", value: money(reserves), icon: "wallet", to: "/services/payout-requests" }
+        ]);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// GET /api/v1/admin/dashboard/ride-types
+router.get("/admin/dashboard/ride-types", adminAuthMiddleware, async (req, res) => {
+    try {
+        const rows = (await db.query(
+            `SELECT service_type, coalesce(sum(agreed_fare), 0) AS total, count(*)::int AS rides
+             FROM rides WHERE status = 'completed' GROUP BY service_type`
+        )).rows;
+        const grand = rows.reduce((sum, row) => sum + Number(row.total), 0) || 1;
+        const tones = { cab: "blue", city_to_city: "violet", rental: "green", parcel: "amber", freight: "red" };
+
+        return success(res, "Ride type earnings retrieved", rows.map((row) => ({
+            id: row.service_type,
+            label: String(row.service_type).replace(/_/g, " "),
+            value: `Rs ${Number(row.total).toLocaleString()}`,
+            rides: row.rides,
+            tone: tones[row.service_type] || "blue",
+            percent: Math.round((Number(row.total) * 100) / grand)
+        })));
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// GET /api/v1/admin/bookings/:type (cab | city-to-city | parcel | freight | rental)
+const BOOKING_TYPES = { cab: "cab", "city-to-city": "city_to_city", parcel: "parcel", freight: "freight", rental: "rental" };
+Object.entries(BOOKING_TYPES).forEach(([slug, enumValue]) => {
+    router.get(`/admin/bookings/${slug}`, adminAuthMiddleware, async (req, res) => {
+        try {
+            const limit = parseInt(req.query.limit, 10) || 500;
+            const result = await db.query(
+                "SELECT * FROM rides WHERE service_type = $1 ORDER BY created_at DESC LIMIT $2",
+                [enumValue, limit]
+            );
+            const data = result.rows.map((row) => ({
+                ...row,
+                orderId: row.order_id,
+                date: row.created_at,
+                customer: row.pickup_address,
+                driver: row.driver_user_id,
+                total: row.agreed_fare,
+                rideStatus: String(row.status || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+                serviceType: slug,
+                pickup: row.pickup_address,
+                dropoff: row.destination_address,
+                paymentMethod: "cash"
+            }));
+            return success(res, "Bookings retrieved", data);
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    });
+});
+
+// Collection delete DELETE /admin/bookings/:id (booking history row remove)
+router.delete("/admin/bookings/:id", adminAuthMiddleware, async (req, res) => {
+    try {
+        const result = await db.query("DELETE FROM rides WHERE id = $1 RETURNING id", [req.params.id]);
+        if (!result.rows[0]) return error(res, "Booking not found", 404);
+        return success(res, "Booking deleted");
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// Support ticket actions (accept / messages / delete)
+router.post("/admin/support/tickets/:id/accept", adminAuthMiddleware, async (req, res) => {
+    try {
+        const agentId = req.admin ? req.admin.user_id : null;
+        const result = await db.query(
+            `UPDATE support_tickets SET status = 'active', assigned_agent_id = $2, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1 RETURNING *`,
+            [req.params.id, agentId]
+        );
+        if (!result.rows[0]) return error(res, "Ticket not found", 404);
+        return success(res, "Ticket accepted", result.rows[0]);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+router.get("/admin/support/tickets/:id/messages", adminAuthMiddleware, async (req, res) => {
+    try {
+        const result = await db.query(
+            "SELECT * FROM support_ticket_messages WHERE ticket_id = $1 ORDER BY created_at ASC",
+            [req.params.id]
+        );
+        return success(res, "Messages retrieved", result.rows);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+router.post("/admin/support/tickets/:id/messages", adminAuthMiddleware, async (req, res) => {
+    try {
+        const text = (req.body && (req.body.text || req.body.message_text)) || "";
+        if (!text.trim()) return error(res, "Message text is required", 400);
+        const senderId = req.admin ? req.admin.user_id : "00000000-0000-0000-0000-000000000000";
+        const result = await db.query(
+            `INSERT INTO support_ticket_messages (ticket_id, sender_user_id, sender_type, message_text)
+             VALUES ($1, $2, 'agent', $3) RETURNING *`,
+            [req.params.id, senderId, text.trim()]
+        );
+        return success(res, "Message sent", result.rows[0], 201);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+router.delete("/admin/support/tickets/:id", adminAuthMiddleware, async (req, res) => {
+    try {
+        const result = await db.query("DELETE FROM support_tickets WHERE id = $1 RETURNING id", [req.params.id]);
+        if (!result.rows[0]) return error(res, "Ticket not found", 404);
+        return success(res, "Ticket deleted");
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// GET /api/v1/admin/dispatch/logs
+router.get("/admin/dispatch/logs", adminAuthMiddleware, async (req, res) => {
+    try {
+        const result = await db.query(
+            `SELECT id, order_id, service_type, status, pickup_address, destination_address, created_at
+             FROM rides ORDER BY created_at DESC LIMIT 100`
+        );
+        const label = (value) => String(value || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+        const logs = result.rows.map((row) => ({
+            id: row.id,
+            orderId: row.order_id,
+            serviceType: row.service_type,
+            type: label(row.service_type),
+            status: label(row.status),
+            pickup: row.pickup_address,
+            dropoff: row.destination_address,
+            period: new Date(row.created_at).toDateString() === new Date().toDateString() ? "today" : "older",
+            createdAt: row.created_at
+        }));
+        return success(res, "Dispatch logs retrieved", logs);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// GET /api/v1/admin/settings/ride — offer timeout & search timer settings
+router.get("/admin/settings/ride", adminAuthMiddleware, async (req, res) => {
+    try {
+        const result = await db.query(
+            "SELECT offer_timeout_seconds, search_timer_seconds, updated_at FROM ride_settings ORDER BY updated_at DESC LIMIT 1"
+        );
+        return success(
+            res,
+            "Ride settings retrieved",
+            result.rows[0] || { offer_timeout_seconds: "", search_timer_seconds: "" }
+        );
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// PUT /api/v1/admin/settings/ride
+router.put("/admin/settings/ride", adminAuthMiddleware, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const offerTimeout = parseInt(body.offer_timeout_seconds, 10);
+        const searchTimer = parseInt(body.search_timer_seconds, 10);
+
+        if (!Number.isInteger(offerTimeout) || offerTimeout <= 0 || !Number.isInteger(searchTimer) || searchTimer <= 0) {
+            return error(res, "offer_timeout_seconds and search_timer_seconds must be positive integers", 400);
+        }
+
+        const existing = await db.query("SELECT id FROM ride_settings LIMIT 1");
+        let result;
+        if (existing.rows[0]) {
+            result = await db.query(
+                `UPDATE ride_settings
+                 SET offer_timeout_seconds = $2, search_timer_seconds = $3, updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1
+                 RETURNING offer_timeout_seconds, search_timer_seconds, updated_at`,
+                [existing.rows[0].id, offerTimeout, searchTimer]
+            );
+        } else {
+            result = await db.query(
+                `INSERT INTO ride_settings (offer_timeout_seconds, search_timer_seconds)
+                 VALUES ($1, $2)
+                 RETURNING offer_timeout_seconds, search_timer_seconds, updated_at`,
+                [offerTimeout, searchTimer]
+            );
+        }
+
+        return success(res, "Ride settings saved", result.rows[0]);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+module.exports = router;
