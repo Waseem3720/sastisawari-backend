@@ -250,7 +250,9 @@ router.post("/admin/support/tickets/:id/messages", adminAuthMiddleware, async (r
     try {
         const text = (req.body && (req.body.text || req.body.message_text)) || "";
         if (!text.trim()) return error(res, "Message text is required", 400);
-        const senderId = req.admin ? req.admin.user_id : "00000000-0000-0000-0000-000000000000";
+        const ticketRes = await db.query("SELECT id FROM support_tickets WHERE id = $1", [req.params.id]);
+        if (!ticketRes.rows[0]) return error(res, "Ticket not found", 404);
+        const senderId = req.admin ? (req.admin.user_id || req.admin.id || "00000000-0000-0000-0000-000000000000") : "00000000-0000-0000-0000-000000000000";
         const result = await db.query(
             `INSERT INTO support_ticket_messages (ticket_id, sender_user_id, sender_type, message_text)
              VALUES ($1, $2, 'agent', $3) RETURNING *`,
@@ -297,16 +299,30 @@ router.get("/admin/dispatch/logs", adminAuthMiddleware, async (req, res) => {
     }
 });
 
-// GET /api/v1/admin/settings/ride — offer timeout & search timer settings
+const { ensureRideSettingsColumns } = require("../utils/rideSettings");
+
+// GET /api/v1/admin/settings/ride — offer timeout, search timer & driver ride rules
 router.get("/admin/settings/ride", adminAuthMiddleware, async (req, res) => {
     try {
+        await ensureRideSettingsColumns();
         const result = await db.query(
-            "SELECT offer_timeout_seconds, search_timer_seconds, updated_at FROM ride_settings ORDER BY updated_at DESC LIMIT 1"
+            `SELECT offer_timeout_seconds, search_timer_seconds,
+                    driver_search_radius_km, min_accept_amount, min_bid_below_zone_percent,
+                    require_document_verification, auto_approve_drivers, updated_at
+             FROM ride_settings ORDER BY updated_at DESC LIMIT 1`
         );
         return success(
             res,
             "Ride settings retrieved",
-            result.rows[0] || { offer_timeout_seconds: "", search_timer_seconds: "" }
+            result.rows[0] || {
+                offer_timeout_seconds: "",
+                search_timer_seconds: "",
+                driver_search_radius_km: 0,
+                min_accept_amount: 0,
+                min_bid_below_zone_percent: 0,
+                require_document_verification: true,
+                auto_approve_drivers: false
+            }
         );
     } catch (err) {
         return error(res, err.message, 500);
@@ -316,12 +332,21 @@ router.get("/admin/settings/ride", adminAuthMiddleware, async (req, res) => {
 // PUT /api/v1/admin/settings/ride
 router.put("/admin/settings/ride", adminAuthMiddleware, async (req, res) => {
     try {
+        await ensureRideSettingsColumns();
         const body = req.body || {};
-        const offerTimeout = parseInt(body.offer_timeout_seconds, 10);
-        const searchTimer = parseInt(body.search_timer_seconds, 10);
+        const offerTimeout = Number(body.offer_timeout_seconds);
+        const searchTimer = Number(body.search_timer_seconds);
+        const radiusKm = body.driver_search_radius_km != null ? Number(body.driver_search_radius_km) : 0;
+        const minAccept = body.min_accept_amount != null ? Number(body.min_accept_amount) : 0;
+        const minBidBelowPct = body.min_bid_below_zone_percent != null ? Number(body.min_bid_below_zone_percent) : 0;
+        const requireDoc = body.require_document_verification !== undefined ? Boolean(body.require_document_verification) : true;
+        const autoApprove = body.auto_approve_drivers !== undefined ? Boolean(body.auto_approve_drivers) : false;
 
         if (!Number.isInteger(offerTimeout) || offerTimeout <= 0 || !Number.isInteger(searchTimer) || searchTimer <= 0) {
             return error(res, "offer_timeout_seconds and search_timer_seconds must be positive integers", 400);
+        }
+        if (!Number.isFinite(radiusKm) || radiusKm < 0 || !Number.isFinite(minAccept) || minAccept < 0 || !Number.isFinite(minBidBelowPct) || minBidBelowPct < 0 || minBidBelowPct > 100) {
+            return error(res, "Invalid radius, minimum fare, or bid below zone percentage", 400);
         }
 
         const existing = await db.query("SELECT id FROM ride_settings LIMIT 1");
@@ -329,17 +354,26 @@ router.put("/admin/settings/ride", adminAuthMiddleware, async (req, res) => {
         if (existing.rows[0]) {
             result = await db.query(
                 `UPDATE ride_settings
-                 SET offer_timeout_seconds = $2, search_timer_seconds = $3, updated_at = CURRENT_TIMESTAMP
+                 SET offer_timeout_seconds = $2,
+                     search_timer_seconds = $3,
+                     driver_search_radius_km = $4,
+                     min_accept_amount = $5,
+                     min_bid_below_zone_percent = $6,
+                     require_document_verification = $7,
+                     auto_approve_drivers = $8,
+                     updated_at = CURRENT_TIMESTAMP
                  WHERE id = $1
-                 RETURNING offer_timeout_seconds, search_timer_seconds, updated_at`,
-                [existing.rows[0].id, offerTimeout, searchTimer]
+                 RETURNING offer_timeout_seconds, search_timer_seconds, driver_search_radius_km, min_accept_amount, min_bid_below_zone_percent, require_document_verification, auto_approve_drivers, updated_at`,
+                [existing.rows[0].id, offerTimeout, searchTimer, radiusKm, minAccept, minBidBelowPct, requireDoc, autoApprove]
             );
         } else {
             result = await db.query(
-                `INSERT INTO ride_settings (offer_timeout_seconds, search_timer_seconds)
-                 VALUES ($1, $2)
-                 RETURNING offer_timeout_seconds, search_timer_seconds, updated_at`,
-                [offerTimeout, searchTimer]
+                `INSERT INTO ride_settings (
+                    offer_timeout_seconds, search_timer_seconds, driver_search_radius_km,
+                    min_accept_amount, min_bid_below_zone_percent, require_document_verification, auto_approve_drivers
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 RETURNING offer_timeout_seconds, search_timer_seconds, driver_search_radius_km, min_accept_amount, min_bid_below_zone_percent, require_document_verification, auto_approve_drivers, updated_at`,
+                [offerTimeout, searchTimer, radiusKm, minAccept, minBidBelowPct, requireDoc, autoApprove]
             );
         }
 

@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS masked_call_sessions (
     virtual_proxy_number VARCHAR(20) NOT NULL,    -- Virtual DID e.g. +9251000111
     passenger_phone VARCHAR(15) NOT NULL,
     driver_phone VARCHAR(15) NOT NULL,
+    provider_session_id VARCHAR(120),
     expires_at TIMESTAMP WITH TIME ZONE NOT NULL, -- Closes after trip completion
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -194,15 +195,18 @@ CREATE TABLE IF NOT EXISTS onboarding_screens (
     target_audience notif_audience_enum NOT NULL,  -- Customer or Driver
     title VARCHAR(100) NOT NULL,
     description TEXT NOT NULL,
-    image_url VARCHAR(500) NOT NULL,
-    display_order INT NOT NULL,
+    image_url VARCHAR(500) NOT NULL DEFAULT '',
+    display_order INT NOT NULL DEFAULT 1,
     is_active BOOLEAN DEFAULT TRUE
 );
 
 CREATE TABLE IF NOT EXISTS promotional_banners (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     title VARCHAR(100) NOT NULL,
-    banner_image_url VARCHAR(500) NOT NULL,
+    description TEXT,
+    offer_text VARCHAR(200),
+    offer_banner BOOLEAN DEFAULT TRUE,
+    banner_image_url TEXT NOT NULL DEFAULT '',
     target_audience notif_audience_enum DEFAULT 'all',
     deep_link_path VARCHAR(200),                  -- e.g. '/subscriptions/plans'
     is_active BOOLEAN DEFAULT TRUE,
@@ -222,24 +226,50 @@ CREATE TABLE IF NOT EXISTS dashboard_resources (
 CREATE INDEX IF NOT EXISTS idx_dashboard_resources_type ON dashboard_resources(resource_type);
 
 -- =====================================================================
--- 11. Masked Calling / Telephony Settings
+-- 11. Masked Calling / Telephony Settings & SOS Alert Settings
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS telephony_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     virtual_proxy_phone VARCHAR(30) NOT NULL,
+    provider VARCHAR(30) DEFAULT 'proxy_did',
+    provider_account_sid VARCHAR(120),
+    provider_auth_token TEXT,
+    provider_service_sid VARCHAR(120),
+    provider_webhook_url VARCHAR(500),
+    is_active BOOLEAN DEFAULT TRUE,
+    last_tested_at TIMESTAMPTZ,
+    last_test_status VARCHAR(30),
+    last_test_error TEXT,
     updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS sos_settings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    channel VARCHAR(30) DEFAULT 'auto',           -- 'auto', 'whatsapp', 'webhook', 'twilio_sms'
+    emergency_number VARCHAR(30),
+    webhook_url VARCHAR(500),
+    webhook_secret TEXT,
+    twilio_from_number VARCHAR(30),
+    is_active BOOLEAN DEFAULT TRUE,
+    last_tested_at TIMESTAMPTZ,
+    last_test_status VARCHAR(30),
+    last_test_error TEXT,
+    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
 
 -- =====================================================================
 -- 12. Firebase Cloud Messaging (FCM) Settings & Registered Device Tokens
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS fcm_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    sender_key VARCHAR(255),
-    web_key VARCHAR(255),
+    sender_key TEXT,
+    web_key TEXT,
     json_file_name VARCHAR(255),
     service_account_json JSONB NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE,
+    last_tested_at TIMESTAMPTZ,
+    last_test_status VARCHAR(30),
+    last_test_error TEXT,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 

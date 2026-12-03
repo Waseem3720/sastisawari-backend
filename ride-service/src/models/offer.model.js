@@ -1,17 +1,68 @@
 const db = require("../config/db");
+const { createHttpError, normalizeUuid } = require("../utils/validation");
 
 const OfferModel = {
-    async createOffer({ ride_id, driver_user_id, offered_fare, estimated_arrival_mins, offer_timeout_seconds }) {
+    async createOffer({
+        ride_id,
+        driver_user_id,
+        offered_fare,
+        estimated_arrival_mins,
+        offer_timeout_seconds,
+        min_bid_below_zone_percent = 0
+    }) {
+        const normalizedRideId = normalizeUuid(ride_id);
+        const normalizedDriverId = normalizeUuid(driver_user_id);
         const client = await db.pool.connect();
         try {
             await client.query("BEGIN");
 
-            // Check if ride is still placed
-            const rideRes = await client.query("SELECT * FROM rides WHERE id = $1 FOR UPDATE", [ride_id]);
+            // Lock parent ride row so bidding & acceptance serialize cleanly on the same ride
+            const rideRes = await client.query("SELECT * FROM rides WHERE id = $1 FOR UPDATE", [normalizedRideId]);
             const ride = rideRes.rows[0];
 
-            if (!ride) throw new Error("Ride not found");
-            if (ride.status !== "placed") throw new Error("Ride is no longer accepting offers");
+            if (!ride) {
+                throw createHttpError("Ride not found", 404);
+            }
+            if (normalizeUuid(ride.passenger_user_id) === normalizedDriverId) {
+                throw createHttpError("Driver cannot submit an offer for their own ride", 400);
+            }
+            if (ride.status !== "placed") {
+                throw createHttpError("Ride is no longer accepting offers", 409);
+            }
+
+            if (ride.zone_id) {
+                const zoneFareRes = await client.query(
+                    "SELECT min_fare FROM zone_fare_configs WHERE zone_id = $1 AND vehicle_type_code = $2 LIMIT 1",
+                    [ride.zone_id, ride.vehicle_type_code]
+                );
+                const minZoneFare = zoneFareRes.rows[0] ? Number(zoneFareRes.rows[0].min_fare) : 0;
+                const pct = Math.min(Math.max(Number(min_bid_below_zone_percent || 0), 0), 100);
+                const minAllowedZoneFare = Number((minZoneFare * (1 - pct / 100)).toFixed(2));
+                if (minAllowedZoneFare > 0 && offered_fare < minAllowedZoneFare) {
+                    throw createHttpError(`Offered fare cannot be below zone minimum fare (Rs ${minAllowedZoneFare})`, 400);
+                }
+            }
+
+            // Expire any stale pending offers from this driver before checking duplicates
+            await client.query(
+                `UPDATE ride_offers
+                 SET status = 'expired'
+                 WHERE ride_id = $1 AND driver_user_id = $2
+                   AND status = 'pending' AND expires_at <= CURRENT_TIMESTAMP`,
+                [normalizedRideId, normalizedDriverId]
+            );
+
+            const duplicateRes = await client.query(
+                `SELECT id
+                 FROM ride_offers
+                 WHERE ride_id = $1 AND driver_user_id = $2
+                   AND (status = 'accepted' OR (status = 'pending' AND expires_at > CURRENT_TIMESTAMP))
+                 LIMIT 1`,
+                [normalizedRideId, normalizedDriverId]
+            );
+            if (duplicateRes.rows[0]) {
+                throw createHttpError("You already have an active offer for this ride", 409);
+            }
 
             const offerRes = await client.query(
                 `INSERT INTO ride_offers (
@@ -19,93 +70,40 @@ const OfferModel = {
                 ) VALUES (
                     $1, $2, $3, $4, 'pending', CURRENT_TIMESTAMP + ($5 * INTERVAL '1 second')
                 ) RETURNING *`,
-                [ride_id, driver_user_id, offered_fare, estimated_arrival_mins, offer_timeout_seconds]
+                [normalizedRideId, normalizedDriverId, offered_fare, estimated_arrival_mins, offer_timeout_seconds]
             );
-            const offer = offerRes.rows[0];
+            let offer = offerRes.rows[0];
 
             // Auto-Accept Evaluation (RIDE-6 & DREQ-4)
             let isAutoAccepted = false;
+            let updatedRide = null;
             if (ride.auto_accept_enabled && Number(offered_fare) <= Number(ride.passenger_proposed_fare)) {
-                // Auto confirm trip instantly
-                await client.query(
-                    `UPDATE ride_offers SET status = 'accepted' WHERE id = $1`,
+                const acceptedOfferRes = await client.query(
+                    `UPDATE ride_offers SET status = 'accepted' WHERE id = $1 RETURNING *`,
                     [offer.id]
                 );
                 await client.query(
-                    `UPDATE ride_offers SET status = 'declined' WHERE ride_id = $1 AND id != $2`,
-                    [ride_id, offer.id]
+                    `UPDATE ride_offers SET status = 'declined' WHERE ride_id = $1 AND id != $2 AND status = 'pending'`,
+                    [normalizedRideId, offer.id]
                 );
-                await client.query(
-                    `UPDATE rides 
+                const rideUpdateRes = await client.query(
+                    `UPDATE rides
                      SET driver_user_id = $2, agreed_fare = $3, status = 'accepted', updated_at = CURRENT_TIMESTAMP
-                     WHERE id = $1`,
-                    [ride_id, driver_user_id, offered_fare]
+                     WHERE id = $1 AND status = 'placed'
+                     RETURNING *`,
+                    [normalizedRideId, normalizedDriverId, offered_fare]
                 );
                 isAutoAccepted = true;
-                offer.status = "accepted";
+                offer = acceptedOfferRes.rows[0] || { ...offer, status: "accepted" };
+                updatedRide = rideUpdateRes.rows[0] || null;
             }
 
             await client.query("COMMIT");
-            return { offer, isAutoAccepted };
-        } catch (err) {
-            await client.query("ROLLBACK");
-            throw err;
-        } finally {
-            client.release();
-        }
-    },
-
-    async getOffersForRide(rideId) {
-        // Return non-expired offers
-        const res = await db.query(
-            `SELECT ro.*
-             FROM ride_offers ro
-             WHERE ro.ride_id = $1
-               AND (ro.status = 'accepted' OR (ro.status = 'pending' AND ro.expires_at > CURRENT_TIMESTAMP))
-             ORDER BY ro.created_at DESC`,
-            [rideId]
-        );
-        return res.rows;
-    },
-
-    async acceptOffer(offerId, passengerUserId) {
-        const client = await db.pool.connect();
-        try {
-            await client.query("BEGIN");
-
-            const offerRes = await client.query("SELECT * FROM ride_offers WHERE id = $1 FOR UPDATE", [offerId]);
-            const offer = offerRes.rows[0];
-
-            if (!offer) throw new Error("Offer not found");
-            if (offer.status !== "pending") throw new Error("Offer is no longer active");
-            if (new Date(offer.expires_at) < new Date()) throw new Error("Offer has expired");
-
-            const rideRes = await client.query("SELECT * FROM rides WHERE id = $1 FOR UPDATE", [offer.ride_id]);
-            const ride = rideRes.rows[0];
-
-            if (!ride) throw new Error("Ride not found");
-            if (ride.passenger_user_id !== passengerUserId) throw new Error("Unauthorized passenger");
-            if (ride.status !== "placed") throw new Error("Ride is already assigned or cancelled");
-
-            // 1. Accept chosen offer
-            await client.query("UPDATE ride_offers SET status = 'accepted' WHERE id = $1", [offerId]);
-
-            // 2. Decline all remaining competing offers
-            await client.query("UPDATE ride_offers SET status = 'declined' WHERE ride_id = $1 AND id != $2", [ride.id, offerId]);
-
-            // 3. Assign ride to driver
-            const updatedRideRes = await client.query(
-                `UPDATE rides 
-                 SET driver_user_id = $2, agreed_fare = $3, status = 'accepted', updated_at = CURRENT_TIMESTAMP 
-                 WHERE id = $1 
-                 RETURNING *`,
-                [ride.id, offer.driver_user_id, offer.offered_fare]
-            );
-
-            await client.query("COMMIT");
             return {
-                ride: updatedRideRes.rows[0],
-                accepted_offer: offer
+                offer,
+                isAutoAccepted,
+                passenger_user_id: normalizeUuid(ride.passenger_user_id),
+                ride: updatedRide
             };
         } catch (err) {
             await client.query("ROLLBACK");
@@ -115,26 +113,203 @@ const OfferModel = {
         }
     },
 
-    async declineOffer(offerId, passengerUserId) {
+    async getOffersForRide(rideId, { driverUserId = null } = {}) {
+        const normalizedRideId = normalizeUuid(rideId);
+        const params = [normalizedRideId];
+        let driverFilter = "";
+        if (driverUserId) {
+            params.push(normalizeUuid(driverUserId));
+            driverFilter = ` AND ro.driver_user_id = $${params.length}`;
+        }
+
         const res = await db.query(
-            `UPDATE ride_offers 
-             SET status = 'declined' 
-             WHERE id = $1 AND status = 'pending'
-             RETURNING *`,
-            [offerId]
+            `SELECT ro.*
+             FROM ride_offers ro
+             WHERE ro.ride_id = $1
+               AND (ro.status = 'accepted' OR (ro.status = 'pending' AND ro.expires_at > CURRENT_TIMESTAMP))
+               ${driverFilter}
+             ORDER BY ro.created_at DESC`,
+            params
         );
-        return res.rows[0] || null;
+        return res.rows;
     },
 
-    async withdrawOffer(offerId, driverUserId) {
-        const res = await db.query(
-            `UPDATE ride_offers 
-             SET status = 'withdrawn' 
-             WHERE id = $1 AND driver_user_id = $2 AND status = 'pending'
-             RETURNING *`,
-            [offerId, driverUserId]
-        );
-        return res.rows[0] || null;
+    async acceptOffer({ rideId, offerId, passengerUserId }) {
+        const normalizedRideId = normalizeUuid(rideId);
+        const normalizedOfferId = normalizeUuid(offerId);
+        const normalizedPassengerId = normalizeUuid(passengerUserId);
+        const client = await db.pool.connect();
+        try {
+            await client.query("BEGIN");
+
+            // Lock the ride FIRST (matching createOffer lock order) to serialize concurrent accepts and prevent deadlocks
+            const rideRes = await client.query("SELECT * FROM rides WHERE id = $1 FOR UPDATE", [normalizedRideId]);
+            const ride = rideRes.rows[0];
+
+            if (!ride) {
+                throw createHttpError("Ride not found", 404);
+            }
+            if (normalizeUuid(ride.passenger_user_id) !== normalizedPassengerId) {
+                throw createHttpError("Unauthorized: you do not own this ride", 403);
+            }
+            if (ride.status !== "placed") {
+                throw createHttpError("Ride is no longer accepting offers", 409);
+            }
+
+            const offerRes = await client.query("SELECT * FROM ride_offers WHERE id = $1 FOR UPDATE", [normalizedOfferId]);
+            const offer = offerRes.rows[0];
+
+            if (!offer) {
+                throw createHttpError("Offer not found", 404);
+            }
+            if (normalizeUuid(offer.ride_id) !== normalizedRideId) {
+                throw createHttpError("Offer does not belong to the specified ride", 400);
+            }
+            if (offer.status !== "pending") {
+                throw createHttpError(`Offer cannot be accepted because it is already ${offer.status}`, 409);
+            }
+            if (new Date(offer.expires_at).getTime() <= Date.now()) {
+                throw createHttpError("Offer has expired", 400);
+            }
+
+            // 1. Atomically mark chosen offer accepted
+            const acceptedOfferRes = await client.query(
+                `UPDATE ride_offers
+                 SET status = 'accepted'
+                 WHERE id = $1 AND ride_id = $2 AND status = 'pending'
+                 RETURNING *`,
+                [normalizedOfferId, normalizedRideId]
+            );
+            if (!acceptedOfferRes.rows[0]) {
+                throw createHttpError("Offer is no longer pending", 409);
+            }
+
+            // 2. Decline all remaining pending competing offers for this ride
+            await client.query(
+                `UPDATE ride_offers
+                 SET status = 'declined'
+                 WHERE ride_id = $1 AND id != $2 AND status = 'pending'`,
+                [normalizedRideId, normalizedOfferId]
+            );
+
+            // 3. Atomically assign ride to driver and transition status to accepted
+            const updatedRideRes = await client.query(
+                `UPDATE rides
+                 SET driver_user_id = $2, agreed_fare = $3, status = 'accepted', updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1 AND status = 'placed'
+                 RETURNING *`,
+                [normalizedRideId, offer.driver_user_id, offer.offered_fare]
+            );
+            if (!updatedRideRes.rows[0]) {
+                throw createHttpError("Ride is no longer accepting offers", 409);
+            }
+
+            await client.query("COMMIT");
+            return {
+                ride: updatedRideRes.rows[0],
+                accepted_offer: acceptedOfferRes.rows[0]
+            };
+        } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+        } finally {
+            client.release();
+        }
+    },
+
+    async declineOffer({ rideId, offerId, passengerUserId }) {
+        const normalizedRideId = normalizeUuid(rideId);
+        const normalizedOfferId = normalizeUuid(offerId);
+        const normalizedPassengerId = normalizeUuid(passengerUserId);
+        const client = await db.pool.connect();
+        try {
+            await client.query("BEGIN");
+
+            const rideRes = await client.query("SELECT * FROM rides WHERE id = $1 FOR UPDATE", [normalizedRideId]);
+            const ride = rideRes.rows[0];
+            if (!ride) throw createHttpError("Ride not found", 404);
+            if (normalizeUuid(ride.passenger_user_id) !== normalizedPassengerId) {
+                throw createHttpError("Unauthorized: you do not own this ride", 403);
+            }
+            if (ride.status !== "placed") {
+                throw createHttpError("Ride is no longer accepting offer decisions", 409);
+            }
+
+            const offerRes = await client.query("SELECT * FROM ride_offers WHERE id = $1 FOR UPDATE", [normalizedOfferId]);
+            const offer = offerRes.rows[0];
+            if (!offer) throw createHttpError("Offer not found", 404);
+            if (normalizeUuid(offer.ride_id) !== normalizedRideId) {
+                throw createHttpError("Offer does not belong to the specified ride", 400);
+            }
+            if (offer.status !== "pending") {
+                throw createHttpError(`Offer cannot be declined because it is already ${offer.status}`, 409);
+            }
+
+            const updatedRes = await client.query(
+                `UPDATE ride_offers
+                 SET status = 'declined'
+                 WHERE id = $1 AND ride_id = $2 AND status = 'pending'
+                 RETURNING *`,
+                [normalizedOfferId, normalizedRideId]
+            );
+
+            await client.query("COMMIT");
+            return {
+                ride,
+                offer: updatedRes.rows[0]
+            };
+        } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+        } finally {
+            client.release();
+        }
+    },
+
+    async withdrawOffer({ rideId, offerId, driverUserId }) {
+        const normalizedRideId = normalizeUuid(rideId);
+        const normalizedOfferId = normalizeUuid(offerId);
+        const normalizedDriverId = normalizeUuid(driverUserId);
+        const client = await db.pool.connect();
+        try {
+            await client.query("BEGIN");
+
+            const rideRes = await client.query("SELECT * FROM rides WHERE id = $1 FOR UPDATE", [normalizedRideId]);
+            const ride = rideRes.rows[0];
+            if (!ride) throw createHttpError("Ride not found", 404);
+
+            const offerRes = await client.query("SELECT * FROM ride_offers WHERE id = $1 FOR UPDATE", [normalizedOfferId]);
+            const offer = offerRes.rows[0];
+            if (!offer) throw createHttpError("Offer not found", 404);
+            if (normalizeUuid(offer.ride_id) !== normalizedRideId) {
+                throw createHttpError("Offer does not belong to the specified ride", 400);
+            }
+            if (normalizeUuid(offer.driver_user_id) !== normalizedDriverId) {
+                throw createHttpError("Unauthorized: you do not own this offer", 403);
+            }
+            if (offer.status !== "pending") {
+                throw createHttpError(`Offer cannot be withdrawn because it is already ${offer.status}`, 409);
+            }
+
+            const updatedRes = await client.query(
+                `UPDATE ride_offers
+                 SET status = 'withdrawn'
+                 WHERE id = $1 AND ride_id = $2 AND driver_user_id = $3 AND status = 'pending'
+                 RETURNING *`,
+                [normalizedOfferId, normalizedRideId, normalizedDriverId]
+            );
+
+            await client.query("COMMIT");
+            return {
+                ride,
+                offer: updatedRes.rows[0]
+            };
+        } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+        } finally {
+            client.release();
+        }
     }
 };
 

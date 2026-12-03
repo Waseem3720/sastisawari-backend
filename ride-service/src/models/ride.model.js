@@ -125,30 +125,78 @@ const RideModel = {
         return res.rows[0] || null;
     },
 
-    async cancelRide(rideId, { reason, cancelled_by }) {
-        const res = await db.query(
-            `UPDATE rides 
-             SET status = 'cancelled',
-                 cancellation_reason = $2,
-                 cancelled_by = $3,
-                 cancelled_at = CURRENT_TIMESTAMP,
-                 updated_at = CURRENT_TIMESTAMP 
-             WHERE id = $1 AND status IN ('placed', 'accepted', 'arrived')
-             RETURNING *`,
-            [rideId, reason, cancelled_by]
-        );
-        return res.rows[0] || null;
+    async cancelRideWithCleanup(rideId, { reason, cancelled_by }) {
+        const client = await db.pool.connect();
+        try {
+            await client.query("BEGIN");
+
+            const lockRes = await client.query(
+                "SELECT id, status FROM rides WHERE id = $1 FOR UPDATE",
+                [rideId]
+            );
+            const current = lockRes.rows[0];
+            if (!current || !["placed", "accepted", "arrived"].includes(current.status)) {
+                await client.query("ROLLBACK");
+                return null;
+            }
+
+            const res = await client.query(
+                `UPDATE rides
+                 SET status = 'cancelled',
+                     cancellation_reason = $2,
+                     cancelled_by = $3,
+                     cancelled_at = CURRENT_TIMESTAMP,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1
+                 RETURNING *`,
+                [rideId, reason, cancelled_by]
+            );
+
+            await client.query(
+                `UPDATE ride_offers
+                 SET status = 'expired'
+                 WHERE ride_id = $1 AND status = 'pending'`,
+                [rideId]
+            );
+
+            await client.query("COMMIT");
+            return {
+                previous_status: current.status,
+                ride: res.rows[0]
+            };
+        } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+        } finally {
+            client.release();
+        }
     },
 
-    async listActiveRequestsForDriver({ vehicle_type_code = null, service_type = null, limit = 20, offset = 0 }) {
+    async cancelRide(rideId, { reason, cancelled_by }) {
+        const result = await this.cancelRideWithCleanup(rideId, { reason, cancelled_by });
+        return result ? result.ride : null;
+    },
+
+    async listActiveRequestsForDriver({
+        vehicle_type_code = null,
+        service_type = null,
+        searchTimerSeconds = 120,
+        limit = 20,
+        offset = 0
+    }) {
         let query = `
-            SELECT r.*, 
+            SELECT r.id, r.order_id, r.service_type, r.passenger_user_id, r.driver_user_id,
+                   r.vehicle_type_code, r.pickup_address, r.pickup_latitude, r.pickup_longitude,
+                   r.destination_address, r.destination_latitude, r.destination_longitude,
+                   r.estimated_distance_km, r.estimated_duration_mins,
+                   r.passenger_proposed_fare, r.agreed_fare, r.surge_multiplier,
+                   r.status, r.auto_accept_enabled, r.zone_id, r.created_at, r.updated_at,
                    (SELECT COUNT(*) FROM ride_offers ro WHERE ro.ride_id = r.id) as offers_count
-            FROM rides r 
+            FROM rides r
             WHERE r.status = 'placed'
-              AND r.created_at > (CURRENT_TIMESTAMP - INTERVAL '2 minutes')
+              AND r.created_at > (CURRENT_TIMESTAMP - ($1 * INTERVAL '1 second'))
         `;
-        const params = [];
+        const params = [searchTimerSeconds];
 
         if (vehicle_type_code) {
             params.push(vehicle_type_code);

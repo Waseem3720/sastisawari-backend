@@ -12,6 +12,7 @@ const telephonyRoutes = require("./routes/telephony.routes");
 const cmsRoutes = require("./routes/cms.routes");
 const adminRoutes = require("./routes/admin.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
+const internalRoutes = require("./routes/internal.routes");
 const errorHandler = require("./middleware/error.middleware");
 const { initSockets } = require("./sockets/socket.handler");
 
@@ -37,6 +38,7 @@ app.set("io", io);
 // Standard Middleware
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
 
 // Service Health Probe
 app.get("/health", async (req, res) => {
@@ -69,6 +71,9 @@ app.use(API_PREFIX, telephonyRoutes);
 app.use(API_PREFIX, cmsRoutes);
 app.use(API_PREFIX, adminRoutes);
 app.use(API_PREFIX, dashboardRoutes);
+
+// Internal Microservice Event Bridge (not exposed via API Gateway)
+app.use("/internal", internalRoutes);
 
 // Global Error Handler Middleware
 app.use(errorHandler);

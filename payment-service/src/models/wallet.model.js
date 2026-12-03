@@ -25,16 +25,21 @@ const WalletModel = {
     // Strict Double-Entry Ledger Modification with Row-Level Pessimistic Locking
     async modifyBalance({
         userId,
+        user_type = "passenger",
         amount,
         txn_type, // 'credit' or 'debit'
         category,
         reference_id = null,
         description,
-        authorized_by_admin_id = null
+        authorized_by_admin_id = null,
+        client: externalClient = null
     }) {
-        const client = await db.pool.connect();
+        const ownsTransaction = !externalClient;
+        const client = externalClient || await db.pool.connect();
         try {
-            await client.query("BEGIN");
+            if (ownsTransaction) {
+                await client.query("BEGIN");
+            }
 
             // Row-level lock (prevents double-spending or race condition)
             const walletRes = await client.query(
@@ -44,11 +49,12 @@ const WalletModel = {
 
             let wallet = walletRes.rows[0];
             if (!wallet) {
-                // Auto create wallet if first time
+                const resolvedType = user_type === "driver" ? "driver" : "passenger";
+                const negativeThreshold = resolvedType === "driver" ? 1000.00 : 0.00;
                 const createRes = await client.query(
-                    `INSERT INTO wallets (user_id, user_type, current_balance)
-                     VALUES ($1, 'passenger', 0.00) RETURNING *`,
-                    [userId]
+                    `INSERT INTO wallets (user_id, user_type, current_balance, negative_threshold)
+                     VALUES ($1, $2, 0.00, $3) RETURNING *`,
+                    [userId, resolvedType, negativeThreshold]
                 );
                 wallet = createRes.rows[0];
             }
@@ -60,15 +66,15 @@ const WalletModel = {
             const currentBal = Number(wallet.current_balance);
             const delta = Number(amount);
 
-            if (delta <= 0) {
+            if (!Number.isFinite(delta) || delta <= 0) {
                 throw new Error("Transaction amount must be strictly greater than zero");
             }
 
             let newBal = currentBal;
             if (txn_type === "credit") {
-                newBal = currentBal + delta;
+                newBal = Number((currentBal + delta).toFixed(2));
             } else if (txn_type === "debit") {
-                newBal = currentBal - delta;
+                newBal = Number((currentBal - delta).toFixed(2));
                 const maxNegative = Number(wallet.negative_threshold || 0);
 
                 // Balance validation check against negative overdraft threshold
@@ -98,7 +104,9 @@ const WalletModel = {
                 ]
             );
 
-            await client.query("COMMIT");
+            if (ownsTransaction) {
+                await client.query("COMMIT");
+            }
             return {
                 wallet_id: wallet.id,
                 balance_before: currentBal,
@@ -106,10 +114,14 @@ const WalletModel = {
                 transaction: txnRes.rows[0]
             };
         } catch (err) {
-            await client.query("ROLLBACK");
+            if (ownsTransaction) {
+                await client.query("ROLLBACK");
+            }
             throw err;
         } finally {
-            client.release();
+            if (ownsTransaction) {
+                client.release();
+            }
         }
     },
 

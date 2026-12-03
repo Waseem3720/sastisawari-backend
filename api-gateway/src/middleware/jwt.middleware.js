@@ -4,11 +4,16 @@ const config = require("../config/config");
 const PUBLIC_PREFIXES = [
     "/health",
     "/socket.io",
+    "/api/v1/auth/config",
     "/api/v1/auth/request-otp",
     "/api/v1/auth/verify-otp",
+    "/api/v1/auth/google",
     "/api/v1/admin/auth/login",
     "/api/v1/vehicles",
-    "/api/v1/content"
+    "/api/v1/content",
+    "/api/v1/wallet/topup/callback",
+    "/api/v1/payouts/callback",
+    "/api/v1/telephony/voice-webhook"
 ];
 
 function isPublicPath(path) {

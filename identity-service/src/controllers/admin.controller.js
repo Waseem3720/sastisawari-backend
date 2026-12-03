@@ -262,9 +262,11 @@ const AdminController = {
             if (!user) {
                 const { generateReferralCode } = require("../utils/password");
                 user = await UserModel.createUser({
-                    phone_number: phone_number || `+92${Date.now().toString().slice(-10)}`,
+                    phone_number: phone_number || null,
                     full_name,
                     email: email.toLowerCase(),
+                    auth_provider: "admin",
+                    is_phone_verified: Boolean(phone_number),
                     referral_code: generateReferralCode("ADM"),
                     primary_role: "admin"
                 });

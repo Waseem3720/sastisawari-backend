@@ -1,13 +1,21 @@
 const db = require("../config/db");
 
 const NotificationModel = {
-    async logNotification({ recipient_user_id, channel, title, body, delivery_status = "delivered", metadata = null }) {
+    async logNotification({
+        recipient_user_id,
+        channel,
+        title,
+        body,
+        delivery_status = "delivered",
+        provider_response_id = null,
+        metadata = null
+    }) {
         const res = await db.query(
             `INSERT INTO notification_logs (
-                recipient_user_id, channel, title, body, delivery_status, metadata
-            ) VALUES ($1, $2, $3, $4, $5, $6)
+                recipient_user_id, channel, title, body, delivery_status, provider_response_id, metadata
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING *`,
-            [recipient_user_id, channel, title, body, delivery_status, metadata]
+            [recipient_user_id, channel, title, body, delivery_status, provider_response_id, metadata]
         );
         return res.rows[0];
     },

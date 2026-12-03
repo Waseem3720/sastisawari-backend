@@ -5,6 +5,7 @@ function setupProxies(app) {
     const proxyOptions = (target) => ({
         target,
         changeOrigin: true,
+        xfwd: true,
         pathRewrite: (_path, req) => req.originalUrl,
         on: {
             error: (err, req, res) => {
@@ -56,6 +57,7 @@ function setupProxies(app) {
     app.use("/api/v1/admin/settings/email-templates", createProxyMiddleware(proxyOptions(config.services.location)));
     app.use("/api/v1/admin/settings/telephony", createProxyMiddleware(proxyOptions(config.services.location)));
     app.use("/api/v1/admin/settings/fcm", createProxyMiddleware(proxyOptions(config.services.location)));
+    app.use("/api/v1/admin/settings/sos", createProxyMiddleware(proxyOptions(config.services.location)));
 
     // 4. Payment Service (Port 5004)
     app.use("/api/v1/wallet", createProxyMiddleware(proxyOptions(config.services.payment)));

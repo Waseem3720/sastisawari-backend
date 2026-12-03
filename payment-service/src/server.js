@@ -21,6 +21,7 @@ const app = express();
 // Standard Middleware
 app.use(cors());
 app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
 
 // Service Health Probe
 app.get("/health", async (req, res) => {

@@ -4,8 +4,10 @@ const AuthController = require("../controllers/auth.controller");
 const authMiddleware = require("../middleware/auth.middleware");
 
 // Public Auth Endpoints
+router.get("/auth/config", AuthController.getAuthConfig);
 router.post("/auth/request-otp", AuthController.requestOTP);
 router.post("/auth/verify-otp", AuthController.verifyOTP);
+router.post("/auth/google", AuthController.googleLogin);
 
 // Protected User State Endpoints
 router.get("/users/me", authMiddleware, AuthController.getMe);

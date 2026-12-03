@@ -15,6 +15,18 @@ app.use(cors());
 app.use(rateLimiter);
 app.use(gatewayJwtVerify);
 
+// Gateway Root Info
+app.get("/", (req, res) => {
+    res.json({
+        success: true,
+        service: "sastisawari-api-gateway",
+        status: "UP",
+        health: "/health",
+        api_base: "/api/v1",
+        timestamp: new Date().toISOString()
+    });
+});
+
 // Gateway Health Probe
 app.get("/health", (req, res) => {
     res.json({
@@ -28,6 +40,14 @@ app.get("/health", (req, res) => {
 // Setup Reverse Proxies to Microservices
 const { socketProxy } = setupProxies(app);
 app.set("socketProxy", socketProxy);
+
+// Clean JSON 404 for unmatched routes
+app.use((req, res) => {
+    res.status(404).json({
+        success: false,
+        message: `Route not found: ${req.method} ${req.originalUrl}`
+    });
+});
 
 // Gateway Error Handler
 app.use(errorHandler);

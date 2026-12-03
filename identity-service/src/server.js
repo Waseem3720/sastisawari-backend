@@ -10,6 +10,7 @@ const vehicleRoutes = require("./routes/vehicle.routes");
 const adminRoutes = require("./routes/admin.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
 const dashboardCoreRoutes = require("./routes/dashboard.core.routes");
+const internalRoutes = require("./routes/internal.routes");
 const errorHandler = require("./middleware/error.middleware");
 
 const PORT = parseInt(process.env.PORT, 10);
@@ -46,6 +47,7 @@ app.get("/health", async (req, res) => {
 
 // Mount Routes with API Version Prefix
 const API_PREFIX = "/api/v1";
+app.use("/", internalRoutes);
 app.use(API_PREFIX, authRoutes);
 app.use(API_PREFIX, userRoutes);
 app.use(API_PREFIX, driverRoutes);

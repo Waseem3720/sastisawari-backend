@@ -3,11 +3,14 @@ const cors = require("cors");
 require("dotenv").config();
 
 const db = require("./config/db");
+const identityDb = require("./config/identityDb");
+const paymentDb = require("./config/paymentDb");
 const rideRoutes = require("./routes/ride.routes");
 const offerRoutes = require("./routes/offer.routes");
 const supportRoutes = require("./routes/support.routes");
 const adminRoutes = require("./routes/admin.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
+const internalRoutes = require("./routes/internal.routes");
 const errorHandler = require("./middleware/error.middleware");
 
 const PORT = parseInt(process.env.PORT, 10);
@@ -44,6 +47,7 @@ app.get("/health", async (req, res) => {
 
 // Mount Routes with API Version Prefix
 const API_PREFIX = "/api/v1";
+app.use("/", internalRoutes);
 app.use(API_PREFIX, rideRoutes);
 app.use(API_PREFIX, offerRoutes);
 app.use(API_PREFIX, supportRoutes);
@@ -57,13 +61,19 @@ const server = app.listen(PORT, () => {
     console.log(`Ride Service running on port ${PORT}`);
 });
 
+let shuttingDown = false;
 function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`Received ${signal}, shutting down Ride Service...`);
     server.close(async () => {
-        try {
-            await db.pool.end();
-        } catch (err) {
-            console.error("Error closing PostgreSQL pool:", err.message);
+        const pools = [db.pool.end(), identityDb.pool.end()];
+        if (paymentDb.pool) pools.push(paymentDb.pool.end());
+        const results = await Promise.allSettled(pools);
+        for (const result of results) {
+            if (result.status === "rejected") {
+                console.error("Error closing PostgreSQL pool:", result.reason?.message || result.reason);
+            }
         }
         process.exit(0);
     });

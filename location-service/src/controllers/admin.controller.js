@@ -43,7 +43,7 @@ async function dispatchCampaign({ title, description, audience, imageUrl }) {
 
     for (const recipient of recipients) {
         try {
-            await sendFcmNotification({
+            const fcmRes = await sendFcmNotification({
                 token: recipient.fcm_token,
                 title,
                 body: description,
@@ -57,9 +57,13 @@ async function dispatchCampaign({ title, description, audience, imageUrl }) {
                 channel: "push",
                 title,
                 body: description,
-                delivery_status: "sent"
+                delivery_status: "sent",
+                provider_response_id: fcmRes?.name || null
             });
         } catch (sendErr) {
+            if (sendErr.unregistered) {
+                await db.query("DELETE FROM device_tokens WHERE user_id = $1 AND fcm_token = $2", [recipient.user_id, recipient.fcm_token]).catch(() => {});
+            }
             await NotificationModel.logNotification({
                 recipient_user_id: recipient.user_id,
                 channel: "push",

@@ -35,7 +35,23 @@ function adminAuthMiddleware(req, res, next) {
     }
 }
 
+function requireDriver(req, res, next) {
+    if (!req.user || req.user.primary_role !== "driver") {
+        return error(res, "Access restricted to drivers", 403);
+    }
+    next();
+}
+
+function requirePassenger(req, res, next) {
+    if (!req.user || req.user.primary_role !== "passenger") {
+        return error(res, "Access restricted to passengers", 403);
+    }
+    next();
+}
+
 module.exports = {
     authMiddleware,
-    adminAuthMiddleware
+    adminAuthMiddleware,
+    requireDriver,
+    requirePassenger
 };

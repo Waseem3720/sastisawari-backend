@@ -1,31 +1,65 @@
 const OfferModel = require("../models/offer.model");
+const RideModel = require("../models/ride.model");
+const paymentDb = require("../config/paymentDb");
 const { requireRideSettings } = require("../utils/rideSettings");
+const { isValidUuid, normalizeUuid } = require("../utils/validation");
+const { notifyOfferCreated, notifyOfferAccepted, notifyRideLifecycle } = require("../utils/notificationBridge");
 const { success, error } = require("../utils/response");
 
+const MAX_FARE_PKR = 10000000;
+
 const OfferController = {
-    // POST /api/v1/rides/:id/offers (Driver submits counter-offer or accepts fare)
+    // POST /api/v1/rides/:id/offers (Verified driver submits counter-offer or accepts fare)
     async createOffer(req, res) {
         try {
-            const rideId = req.params.id;
-            const { offered_fare, estimated_arrival_mins } = req.body;
-
-            if (!offered_fare || Number(offered_fare) <= 0) {
-                return error(res, "Valid offered fare is required", 400);
+            const rideId = normalizeUuid(req.params.id);
+            if (!isValidUuid(rideId)) {
+                return error(res, "Invalid ride ID format", 400);
             }
 
-            const etaMins = parseInt(estimated_arrival_mins, 10);
+            const { offered_fare, estimated_arrival_mins } = req.body || {};
+
+            const fare = Number(offered_fare);
+            if (!Number.isFinite(fare) || fare <= 0) {
+                return error(res, "Valid positive offered_fare is required", 400);
+            }
+            if (fare > MAX_FARE_PKR) {
+                return error(res, `offered_fare cannot exceed Rs ${MAX_FARE_PKR}`, 400);
+            }
+
+            const etaMins = Number(estimated_arrival_mins);
             if (!Number.isInteger(etaMins) || etaMins <= 0) {
-                return error(res, "Valid positive estimated_arrival_mins is required", 400);
+                return error(res, "Valid positive integer estimated_arrival_mins is required", 400);
             }
 
-            const { offerTimeoutSeconds } = await requireRideSettings();
+            const driverUserId = normalizeUuid(req.user.id);
+            const { offerTimeoutSeconds, minAcceptAmount, minBidBelowZonePercent } = await requireRideSettings();
 
-            const { offer, isAutoAccepted } = await OfferModel.createOffer({
+            if (minAcceptAmount > 0 && fare < minAcceptAmount) {
+                return error(res, `Offered fare cannot be below minimum accepted fare (Rs ${minAcceptAmount})`, 400);
+            }
+
+            const subCheck = await paymentDb.checkDriverSubscriptionEligibility(driverUserId);
+            if (subCheck.required && !subCheck.eligible) {
+                return error(res, "Active driver subscription plan is required to submit ride offers", 403);
+            }
+
+            const { offer, isAutoAccepted, passenger_user_id, ride } = await OfferModel.createOffer({
                 ride_id: rideId,
-                driver_user_id: req.user.id,
-                offered_fare: Number(offered_fare),
+                driver_user_id: driverUserId,
+                offered_fare: Number(fare.toFixed(2)),
                 estimated_arrival_mins: etaMins,
-                offer_timeout_seconds: offerTimeoutSeconds
+                offer_timeout_seconds: offerTimeoutSeconds,
+                min_bid_below_zone_percent: minBidBelowZonePercent
+            });
+
+            notifyOfferCreated({
+                rideId,
+                passengerUserId: passenger_user_id,
+                driverUserId,
+                offer,
+                isAutoAccepted,
+                ride
             });
 
             return success(
@@ -44,55 +78,120 @@ const OfferController = {
     // GET /api/v1/rides/:id/offers (Passenger views incoming offers)
     async getOffers(req, res) {
         try {
-            const rideId = req.params.id;
-            const offers = await OfferModel.getOffersForRide(rideId);
+            const rideId = normalizeUuid(req.params.id);
+            if (!isValidUuid(rideId)) {
+                return error(res, "Invalid ride ID format", 400);
+            }
+
+            const ride = await RideModel.findById(rideId);
+            if (!ride) {
+                return error(res, "Ride not found", 404);
+            }
+
+            const userId = normalizeUuid(req.user.id);
+            const isPassenger = normalizeUuid(ride.passenger_user_id) === userId;
+            const isDriver = req.user.primary_role === "driver";
+            if (!isPassenger && !isDriver) {
+                return error(res, "Only the ride passenger or drivers can view offers", 403);
+            }
+
+            const offers = await OfferModel.getOffersForRide(
+                rideId,
+                isPassenger ? {} : { driverUserId: userId }
+            );
             return success(res, "Active offers retrieved", offers);
         } catch (err) {
             return error(res, err.message, 500);
         }
     },
 
-    // POST /api/v1/rides/:id/offers/:offerId/accept (Passenger picks an offer)
+    // POST /api/v1/rides/:id/offers/:offerId/accept (Passenger accepts an offer for their ride)
     async acceptOffer(req, res) {
         try {
-            const offerId = req.params.offerId;
-            const result = await OfferModel.acceptOffer(offerId, req.user.id);
+            const rideId = normalizeUuid(req.params.id);
+            const offerId = normalizeUuid(req.params.offerId);
+            if (!isValidUuid(rideId) || !isValidUuid(offerId)) {
+                return error(res, "Invalid ride ID or offer ID format", 400);
+            }
+
+            const passengerUserId = normalizeUuid(req.user.id);
+            const result = await OfferModel.acceptOffer({
+                rideId,
+                offerId,
+                passengerUserId
+            });
+
+            notifyOfferAccepted({
+                rideId,
+                passengerUserId,
+                driverUserId: result.ride.driver_user_id,
+                ride: result.ride,
+                acceptedOffer: result.accepted_offer
+            });
 
             return success(res, "Offer accepted! Captain assigned and on the way.", result);
         } catch (err) {
-            return error(res, err.message, 400);
+            return error(res, err.message, err.statusCode || 400);
         }
     },
 
     // POST /api/v1/rides/:id/offers/:offerId/decline
     async declineOffer(req, res) {
         try {
-            const offerId = req.params.offerId;
-            const declined = await OfferModel.declineOffer(offerId, req.user.id);
-
-            if (!declined) {
-                return error(res, "Offer not found or already processed", 404);
+            const rideId = normalizeUuid(req.params.id);
+            const offerId = normalizeUuid(req.params.offerId);
+            if (!isValidUuid(rideId) || !isValidUuid(offerId)) {
+                return error(res, "Invalid ride ID or offer ID format", 400);
             }
 
-            return success(res, "Offer declined", declined);
+            const passengerUserId = normalizeUuid(req.user.id);
+            const result = await OfferModel.declineOffer({
+                rideId,
+                offerId,
+                passengerUserId
+            });
+
+            notifyRideLifecycle({
+                eventType: "ride_offer_declined",
+                rideId,
+                passengerUserId,
+                driverUserId: result.offer.driver_user_id,
+                payload: { offer: result.offer }
+            });
+
+            return success(res, "Offer declined", result.offer);
         } catch (err) {
-            return error(res, err.message, 500);
+            return error(res, err.message, err.statusCode || 500);
         }
     },
 
     // POST /api/v1/rides/:id/offers/:offerId/withdraw (Captain withdraws offer)
     async withdrawOffer(req, res) {
         try {
-            const offerId = req.params.offerId;
-            const withdrawn = await OfferModel.withdrawOffer(offerId, req.user.id);
-
-            if (!withdrawn) {
-                return error(res, "Offer not found or is no longer pending", 404);
+            const rideId = normalizeUuid(req.params.id);
+            const offerId = normalizeUuid(req.params.offerId);
+            if (!isValidUuid(rideId) || !isValidUuid(offerId)) {
+                return error(res, "Invalid ride ID or offer ID format", 400);
             }
 
-            return success(res, "Offer withdrawn successfully", withdrawn);
+            const driverUserId = normalizeUuid(req.user.id);
+            const result = await OfferModel.withdrawOffer({
+                rideId,
+                offerId,
+                driverUserId
+            });
+
+            notifyRideLifecycle({
+                eventType: "ride_offer_withdrawn",
+                rideId,
+                passengerUserId: result.ride.passenger_user_id,
+                driverUserId,
+                payload: { offer: result.offer }
+            });
+
+            return success(res, "Offer withdrawn successfully", result.offer);
         } catch (err) {
-            return error(res, err.message, 500);
+            return error(res, err.message, err.statusCode || 500);
         }
     }
 };

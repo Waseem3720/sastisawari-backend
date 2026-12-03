@@ -1,6 +1,57 @@
 const db = require("../config/db");
 
+const DRIVER_RIDE_SETTINGS_KEY = "sasti-sawari-driver-ride-settings";
+
+async function getOnboardingRules() {
+    try {
+        const res = await db.query(
+            "SELECT value FROM dashboard_settings WHERE key = $1 LIMIT 1",
+            [DRIVER_RIDE_SETTINGS_KEY]
+        );
+        const val = res.rows[0]?.value || {};
+        return {
+            requireDocumentVerification: val.documentVerification !== "No",
+            autoApprove: val.autoApprove === "Yes"
+        };
+    } catch {
+        return { requireDocumentVerification: true, autoApprove: false };
+    }
+}
+
 const DriverModel = {
+    async evaluateAutoApproval(userId) {
+        const { requireDocumentVerification, autoApprove } = await getOnboardingRules();
+        if (!autoApprove) return null;
+
+        const profile = await this.findByUserId(userId);
+        if (!profile) return null;
+
+        if (requireDocumentVerification) {
+            const docsRes = await db.query(
+                "SELECT document_type FROM driver_documents WHERE driver_profile_id = $1",
+                [profile.id]
+            );
+            const docTypes = new Set(docsRes.rows.map((r) => r.document_type));
+            const vehRes = await db.query(
+                "SELECT id FROM driver_vehicles WHERE driver_profile_id = $1 AND is_active_vehicle = TRUE LIMIT 1",
+                [profile.id]
+            );
+            const complete = Boolean(profile.cnic_number && profile.license_number)
+                && docTypes.has("license_front")
+                && docTypes.has("cnic_front")
+                && Boolean(vehRes.rows[0]);
+            if (!complete) return null;
+
+            await db.query(
+                `UPDATE driver_documents
+                 SET status = 'approved', verified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                 WHERE driver_profile_id = $1 AND status = 'pending'`,
+                [profile.id]
+            );
+        }
+
+        return this.updateApprovalStatus(profile.id, { status: "approved" });
+    },
     async findByUserId(userId) {
         const res = await db.query(
             "SELECT * FROM driver_profiles WHERE user_id = $1",

@@ -5,6 +5,15 @@ const { adminAuthMiddleware } = require("../middleware/role.middleware");
 const { success, error } = require("../utils/response");
 const { randomUUID } = require("crypto");
 const nodemailer = require("nodemailer");
+const {
+    getRawSetting,
+    sanitizeSettingForAdmin,
+    loadDecryptedSetting,
+    saveEncryptedSetting,
+    recordTestResult
+} = require("../utils/providerSettings");
+const { isMaskedPlaceholder } = require("../utils/secretCrypto");
+const { fetchGoogleJwks } = require("../utils/googleOAuth");
 
 /**
  * Admin Dashboard ke woh resources jo identity-service ke paas hain.
@@ -13,7 +22,7 @@ const nodemailer = require("nodemailer");
  */
 const GENERIC_TYPES = ["documents", "rewards/categories", "incentives/levels", "dispatch/users"];
 
-// Tables ek dafa ensure kar lo (schema.sql ke baghair bhi chalta rahe).
+// Tables & safe non-destructive column migrations ensure kar lo.
 (async () => {
     try {
         await db.query(`CREATE TABLE IF NOT EXISTS dashboard_resources (
@@ -28,6 +37,10 @@ const GENERIC_TYPES = ["documents", "rewards/categories", "incentives/levels", "
             value JSONB NOT NULL,
             updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         )`);
+        await db.query(`ALTER TABLE users ALTER COLUMN phone_number DROP NOT NULL`);
+        await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(255) UNIQUE`);
+        await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(30) DEFAULT 'phone'`);
+        await db.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_email_verified BOOLEAN DEFAULT FALSE`);
     } catch (err) {
         console.error("Dashboard tables init failed:", err.message);
     }
@@ -125,34 +138,183 @@ router.get("/admin/incentives/hierarchy", adminAuthMiddleware, async (req, res) 
     }
 });
 
-// Generic settings store: GET/PUT /admin/settings/:key
+// Generic encrypted-aware settings store: GET/PUT /admin/settings/:key
 router.get("/admin/settings/:key", adminAuthMiddleware, async (req, res) => {
     try {
-        const result = await db.query("SELECT value FROM dashboard_settings WHERE key = $1", [req.params.key]);
-        return success(res, "Settings retrieved", result.rows[0] ? result.rows[0].value : {});
+        const row = await getRawSetting(req.params.key);
+        if (!row) return success(res, "Settings retrieved", {});
+        return success(res, "Settings retrieved", {
+            ...sanitizeSettingForAdmin(req.params.key, row.value),
+            updated_at: row.updated_at
+        });
     } catch (err) {
-        return error(res, err.message, 500);
+        return error(res, err.message, err.statusCode || 500);
     }
 });
 
 router.put("/admin/settings/:key", adminAuthMiddleware, async (req, res) => {
     try {
-        const result = await db.query(
-            `INSERT INTO dashboard_settings (key, value, updated_at)
-             VALUES ($1, $2, CURRENT_TIMESTAMP)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP
-             RETURNING value`,
-            [req.params.key, req.body || {}]
-        );
-        return success(res, "Settings saved", result.rows[0].value);
+        const saved = await saveEncryptedSetting(req.params.key, req.body || {});
+        return success(res, "Settings saved", saved);
     } catch (err) {
-        return error(res, err.message, 500);
+        return error(res, err.message, err.statusCode || 500);
     }
 });
 
-// SMTP test — dashboard ke diye gaye credentials se asli test email bhejta hai.
+// WhatsApp OTP Cloud API Connection Test (uses form inputs or stored encrypted credentials)
+router.post("/admin/settings/whatsapp-otp/test", adminAuthMiddleware, async (req, res) => {
+    const key = "sasti-sawari-whatsapp-otp";
+    try {
+        const stored = (await loadDecryptedSetting(key)) || {};
+        const body = req.body || {};
+        const accessToken = !isMaskedPlaceholder(body.accessToken) ? String(body.accessToken).trim() : String(stored.accessToken || "").trim();
+        const phoneNumberId = String(body.phoneNumberId ?? stored.phoneNumberId ?? "").trim();
+        const graphVersion = String(body.graphVersion ?? stored.graphVersion ?? "v19.0").trim() || "v19.0";
+
+        if (!accessToken || !phoneNumberId) {
+            return error(res, "WhatsApp Access Token and Phone Number ID are required to test the connection", 400);
+        }
+
+        const graphBase = (process.env.WHATSAPP_API_BASE_URL || "https://graph.facebook.com").replace(/\/+$/, "");
+        const testUrl = `${graphBase}/${graphVersion}/${encodeURIComponent(phoneNumberId)}?fields=id,display_phone_number,verified_name,quality_rating`;
+        const waRes = await fetch(testUrl, {
+            method: "GET",
+            headers: { "Authorization": `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(8000)
+        });
+        const waJson = await waRes.json().catch(() => ({}));
+        if (!waRes.ok) {
+            const msg = waJson?.error?.message || `Meta Graph API returned HTTP ${waRes.status}`;
+            const diag = await recordTestResult(key, { ok: false, message: msg });
+            return error(res, `WhatsApp connection test failed: ${msg}`, 502, diag);
+        }
+
+        const diag = await recordTestResult(key, { ok: true });
+        return success(res, "WhatsApp Cloud API connection verified", { ...waJson, ...diag });
+    } catch (err) {
+        await recordTestResult(key, { ok: false, message: err.message }).catch(() => {});
+        return error(res, `WhatsApp connection test failed: ${err.message}`, err.statusCode || 502);
+    }
+});
+
+// Map Provider Connection Test (Google Maps Geocoding / Mapbox / OSM Nominatim)
+router.post("/admin/settings/map/test", adminAuthMiddleware, async (req, res) => {
+    const key = "sasti-sawari-map-settings";
+    try {
+        const stored = (await loadDecryptedSetting(key)) || {};
+        const body = req.body || {};
+        const mapType = String(body.mapType ?? stored.mapType ?? "Google Map").trim();
+        const googleServerKey = !isMaskedPlaceholder(body.googleServerKey)
+            ? String(body.googleServerKey).trim()
+            : String(stored.googleServerKey || "").trim();
+        const googleKey = !isMaskedPlaceholder(body.googleKey)
+            ? String(body.googleKey).trim()
+            : String(stored.googleKey || "").trim();
+        const mapboxToken = !isMaskedPlaceholder(body.mapboxToken)
+            ? String(body.mapboxToken).trim()
+            : String(stored.mapboxToken || "").trim();
+
+        if (mapType === "Google Map") {
+            const activeKey = googleServerKey || googleKey;
+            if (!activeKey) {
+                return error(res, "A Google Maps API key is required to test Google Map connectivity", 400);
+            }
+            const base = (process.env.GOOGLE_MAPS_API_BASE_URL || "https://maps.googleapis.com").replace(/\/+$/, "");
+            const gRes = await fetch(
+                `${base}/maps/api/geocode/json?address=Lahore,Pakistan&key=${encodeURIComponent(activeKey)}`,
+                { signal: AbortSignal.timeout(8000) }
+            );
+            const gData = await gRes.json().catch(() => ({}));
+            if (!gRes.ok || (gData.status && gData.status !== "OK" && gData.status !== "ZERO_RESULTS")) {
+                const msg = gData.error_message || gData.status || `HTTP ${gRes.status}`;
+                const diag = await recordTestResult(key, { ok: false, message: msg });
+                return error(res, `Google Maps API test failed: ${msg}`, 502, diag);
+            }
+            const diag = await recordTestResult(key, { ok: true });
+            return success(res, "Google Maps API key verified", { provider: "Google Map", status: gData.status || "OK", ...diag });
+        }
+
+        if (mapType === "Mapbox") {
+            if (!mapboxToken) {
+                return error(res, "Mapbox Access Token is required to test Mapbox connectivity", 400);
+            }
+            const base = (process.env.MAPBOX_API_BASE_URL || "https://api.mapbox.com").replace(/\/+$/, "");
+            const mRes = await fetch(
+                `${base}/geocoding/v5/mapbox.places/Lahore.json?limit=1&access_token=${encodeURIComponent(mapboxToken)}`,
+                { signal: AbortSignal.timeout(8000) }
+            );
+            const mData = await mRes.json().catch(() => ({}));
+            if (!mRes.ok) {
+                const msg = mData?.message || `Mapbox returned HTTP ${mRes.status}`;
+                const diag = await recordTestResult(key, { ok: false, message: msg });
+                return error(res, `Mapbox API test failed: ${msg}`, 502, diag);
+            }
+            const diag = await recordTestResult(key, { ok: true });
+            return success(res, "Mapbox access token verified", { provider: "Mapbox", features: (mData.features || []).length, ...diag });
+        }
+
+        const osmRes = await fetch("https://nominatim.openstreetmap.org/status.php?format=json", {
+            headers: { "User-Agent": "SastiSawari/1.0" },
+            signal: AbortSignal.timeout(8000)
+        });
+        if (!osmRes.ok) {
+            const msg = `OSM Nominatim returned HTTP ${osmRes.status}`;
+            const diag = await recordTestResult(key, { ok: false, message: msg });
+            return error(res, msg, 502, diag);
+        }
+        const diag = await recordTestResult(key, { ok: true });
+        return success(res, "OSM Map service reachable", { provider: "OSM Map", ...diag });
+    } catch (err) {
+        await recordTestResult(key, { ok: false, message: err.message }).catch(() => {});
+        return error(res, `Map connection test failed: ${err.message}`, err.statusCode || 502);
+    }
+});
+
+// Google OAuth Connection / Discovery Test
+router.post("/admin/settings/google-oauth/test", adminAuthMiddleware, async (req, res) => {
+    const key = "sasti-sawari-general-settings";
+    try {
+        const stored = (await loadDecryptedSetting(key)) || {};
+        const body = req.body || {};
+        const clientId = String(body.clientId ?? stored.clientId ?? "").trim();
+        const redirectUri = String(body.redirectUri ?? stored.redirectUri ?? "").trim();
+
+        if (!clientId) {
+            return error(res, "Google OAuth Client ID is required", 400);
+        }
+        if (redirectUri) {
+            try {
+                new URL(redirectUri);
+            } catch {
+                return error(res, "Authorized Redirect URI must be a valid http/https URL", 400);
+            }
+        }
+
+        const jwks = await fetchGoogleJwks(true);
+        const diag = await recordTestResult(key, { ok: true });
+        return success(res, "Google OAuth discovery & signing keys verified", {
+            client_id: clientId,
+            jwks_keys_loaded: jwks.size,
+            ...diag
+        });
+    } catch (err) {
+        await recordTestResult(key, { ok: false, message: err.message }).catch(() => {});
+        return error(res, `Google OAuth test failed: ${err.message}`, err.statusCode || 502);
+    }
+});
+
+// SMTP test — form values or stored encrypted credentials se asli test email bhejta hai.
 router.post("/admin/settings/smtp/test", adminAuthMiddleware, async (req, res) => {
-    const { host, port, userName, password, encryption, recipient } = req.body || {};
+    const key = "sasti-sawari-smtp-settings";
+    const stored = (await loadDecryptedSetting(key)) || {};
+    const body = req.body || {};
+    const host = String(body.host ?? stored.host ?? "").trim();
+    const port = body.port ?? stored.port;
+    const userName = String(body.userName ?? stored.userName ?? "").trim();
+    const password = !isMaskedPlaceholder(body.password) ? String(body.password) : String(stored.password || "");
+    const encryption = String(body.encryption ?? stored.encryption ?? "TLS").trim();
+    const recipient = String(body.recipient || "").trim();
+
     if (!recipient) return error(res, "Recipient email is required", 400);
     if (!host || !port || !userName || !password) {
         return error(res, "SMTP host, port, user name and password are required", 400);
@@ -173,10 +335,12 @@ router.post("/admin/settings/smtp/test", adminAuthMiddleware, async (req, res) =
             from: userName,
             to: recipient,
             subject: "Sasti Sawari — SMTP test email",
-            text: "Ye test email Sasti Sawari admin dashboard ke SMTP settings se bheji gayi hai."
+            text: "This test email was sent using Sasti Sawari SMTP settings."
         });
-        return success(res, `Test email sent to ${recipient}`);
+        const diag = await recordTestResult(key, { ok: true });
+        return success(res, `Test email sent to ${recipient}`, diag);
     } catch (err) {
+        await recordTestResult(key, { ok: false, message: err.message }).catch(() => {});
         return error(res, `SMTP test failed: ${err.message}`, 502);
     } finally {
         transporter.close();

@@ -270,13 +270,14 @@ CREATE TABLE IF NOT EXISTS surge_pricing_rules (
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS trip_ratings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    ride_id UUID UNIQUE NOT NULL REFERENCES rides(id) ON DELETE CASCADE,
+    ride_id UUID NOT NULL REFERENCES rides(id) ON DELETE CASCADE,
     rater_user_id UUID NOT NULL,
     rated_user_id UUID NOT NULL,
     score INT CHECK (score BETWEEN 1 AND 5),
     quick_tags TEXT[],                            -- e.g. {'safe_driving', 'clean_car', 'polite'}
     comments TEXT,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_trip_rating_ride_rater UNIQUE (ride_id, rater_user_id)
 );
 
 -- =====================================================================
@@ -323,5 +324,10 @@ CREATE TABLE IF NOT EXISTS ride_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     offer_timeout_seconds INT NOT NULL,
     search_timer_seconds INT NOT NULL,
+    driver_search_radius_km NUMERIC(8, 2) DEFAULT 0.00,
+    min_accept_amount NUMERIC(10, 2) DEFAULT 0.00,
+    min_bid_below_zone_percent NUMERIC(5, 2) DEFAULT 0.00,
+    require_document_verification BOOLEAN DEFAULT TRUE,
+    auto_approve_drivers BOOLEAN DEFAULT FALSE,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );

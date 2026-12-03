@@ -113,11 +113,15 @@ CREATE TABLE IF NOT EXISTS payment_gateway_configs (
     gateway payment_gateway_enum UNIQUE NOT NULL,
     store_id VARCHAR(100),                         -- EasyPaisa Store ID / JazzCash Merchant ID
     username VARCHAR(100),
-    password_hash VARCHAR(255),
-    integrity_salt VARCHAR(255),
+    password_hash TEXT,
+    integrity_salt TEXT,
     account_number VARCHAR(50),
+    disbursement_url VARCHAR(500),
     is_active BOOLEAN DEFAULT TRUE,
     is_sandbox BOOLEAN DEFAULT TRUE,
+    last_tested_at TIMESTAMPTZ,
+    last_test_status VARCHAR(30),
+    last_test_error TEXT,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -188,6 +192,9 @@ CREATE TABLE IF NOT EXISTS payout_requests (
     account_number_iban VARCHAR(50) NOT NULL,
     status payout_status_enum DEFAULT 'pending',
     rejection_reason TEXT,
+    provider_transfer_ref VARCHAR(120),
+    reconciliation_status VARCHAR(30) DEFAULT 'unreconciled',
+    raw_provider_response JSONB,
     processed_by_admin_id UUID,
     processed_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -240,6 +247,7 @@ CREATE TABLE IF NOT EXISTS loyalty_transactions (
 CREATE TABLE IF NOT EXISTS platform_financial_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     business_model business_model_enum DEFAULT 'subscription_only',
+    commission_rate_percent NUMERIC(5, 2) DEFAULT 0.00,
     cancellation_charge_type VARCHAR(10) DEFAULT 'fix', -- 'fix', 'percentage'
     cancellation_charge_value NUMERIC(10, 2) DEFAULT 50.00,
     cancellation_charge_status BOOLEAN DEFAULT TRUE,

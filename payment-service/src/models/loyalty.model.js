@@ -51,10 +51,13 @@ const LoyaltyModel = {
         }
     },
 
-    async redeemPoints(customerUserId, pointsToRedeem) {
-        const client = await db.pool.connect();
+    async redeemPoints(customerUserId, pointsToRedeem, externalClient = null) {
+        const ownsTransaction = !externalClient;
+        const client = externalClient || await db.pool.connect();
         try {
-            await client.query("BEGIN");
+            if (ownsTransaction) {
+                await client.query("BEGIN");
+            }
 
             const accRes = await client.query(
                 "SELECT * FROM customer_loyalty_accounts WHERE customer_user_id = $1 FOR UPDATE",
@@ -79,17 +82,23 @@ const LoyaltyModel = {
 
             await client.query(
                 `INSERT INTO loyalty_transactions (customer_user_id, points, category)
-                 VALUES ($1, -$2, 'wallet_conversion')`,
-                [customerUserId, pointsToRedeem]
+                 VALUES ($1, $2, 'wallet_conversion')`,
+                [customerUserId, -pointsToRedeem]
             );
 
-            await client.query("COMMIT");
+            if (ownsTransaction) {
+                await client.query("COMMIT");
+            }
             return updatedAccRes.rows[0];
         } catch (err) {
-            await client.query("ROLLBACK");
+            if (ownsTransaction) {
+                await client.query("ROLLBACK");
+            }
             throw err;
         } finally {
-            client.release();
+            if (ownsTransaction) {
+                client.release();
+            }
         }
     }
 };

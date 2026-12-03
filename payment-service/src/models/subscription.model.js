@@ -11,14 +11,14 @@ const SubscriptionModel = {
         return res.rows[0] || null;
     },
 
-    async createSubscription({ driver_user_id, plan_id, payment_method, price_paid, duration_days, duration_hours = null }) {
+    async createSubscription({ driver_user_id, plan_id, payment_method, price_paid, duration_days, duration_hours = null }, client = db) {
         // Calculate expiry timestamp
         let intervalString = `${duration_days} days`;
         if (duration_hours && duration_hours > 0) {
             intervalString = `${duration_hours} hours`;
         }
 
-        const res = await db.query(
+        const res = await client.query(
             `INSERT INTO driver_subscriptions (
                 driver_user_id, plan_id, payment_method, price_paid,
                 starts_at, expires_at, status

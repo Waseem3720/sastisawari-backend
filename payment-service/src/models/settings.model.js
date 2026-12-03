@@ -1,7 +1,19 @@
 const db = require("../config/db");
 
+let financialColsEnsured = false;
+async function ensureFinancialColumns() {
+    if (financialColsEnsured) return;
+    financialColsEnsured = true;
+    try {
+        await db.query("ALTER TABLE platform_financial_settings ADD COLUMN IF NOT EXISTS commission_rate_percent NUMERIC(5, 2) DEFAULT 0.00");
+    } catch {
+        // Ignore if table not initialized yet
+    }
+}
+
 const SettingsModel = {
     async getFinancialSettings() {
+        await ensureFinancialColumns();
         const res = await db.query("SELECT * FROM platform_financial_settings LIMIT 1");
         return res.rows[0] || null;
     },
@@ -17,10 +29,12 @@ const SettingsModel = {
     },
 
     async updateFinancialSettings(data = {}) {
+        await ensureFinancialColumns();
         const current = await this.getFinancialSettings();
         if (!current) {
             const allowed = [
                 "business_model",
+                "commission_rate_percent",
                 "cancellation_charge_type",
                 "cancellation_charge_value",
                 "cancellation_charge_status",
@@ -49,20 +63,22 @@ const SettingsModel = {
         const res = await db.query(
             `UPDATE platform_financial_settings
              SET business_model = COALESCE($2, business_model),
-                 cancellation_charge_type = COALESCE($3, cancellation_charge_type),
-                 cancellation_charge_value = COALESCE($4, cancellation_charge_value),
-                 cancellation_charge_status = COALESCE($5, cancellation_charge_status),
-                 min_deposit_amount = COALESCE($6, min_deposit_amount),
-                 min_withdrawal_amount = COALESCE($7, min_withdrawal_amount),
-                 loyalty_points_per_ride = COALESCE($8, loyalty_points_per_ride),
-                 loyalty_conversion_rate = COALESCE($9, loyalty_conversion_rate),
-                 min_redeemable_points = COALESCE($10, min_redeemable_points),
+                 commission_rate_percent = COALESCE($3, commission_rate_percent),
+                 cancellation_charge_type = COALESCE($4, cancellation_charge_type),
+                 cancellation_charge_value = COALESCE($5, cancellation_charge_value),
+                 cancellation_charge_status = COALESCE($6, cancellation_charge_status),
+                 min_deposit_amount = COALESCE($7, min_deposit_amount),
+                 min_withdrawal_amount = COALESCE($8, min_withdrawal_amount),
+                 loyalty_points_per_ride = COALESCE($9, loyalty_points_per_ride),
+                 loyalty_conversion_rate = COALESCE($10, loyalty_conversion_rate),
+                 min_redeemable_points = COALESCE($11, min_redeemable_points),
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = $1
              RETURNING *`,
             [
                 current.id,
                 data.business_model ?? null,
+                data.commission_rate_percent ?? null,
                 data.cancellation_charge_type ?? null,
                 data.cancellation_charge_value ?? null,
                 data.cancellation_charge_status ?? null,

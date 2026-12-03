@@ -36,6 +36,14 @@ const SupportModel = {
         }
     },
 
+    async getTicketById(ticketId) {
+        const res = await db.query(
+            "SELECT * FROM support_tickets WHERE id = $1",
+            [ticketId]
+        );
+        return res.rows[0] || null;
+    },
+
     async getUserTickets(userId) {
         const res = await db.query(
             "SELECT * FROM support_tickets WHERE user_id = $1 ORDER BY created_at DESC",
@@ -74,14 +82,28 @@ const SupportModel = {
     },
 
     async addMessage({ ticket_id, sender_user_id, sender_type, message_text, attachment_url = null }) {
-        const res = await db.query(
-            `INSERT INTO support_ticket_messages (
-                ticket_id, sender_user_id, sender_type, message_text, attachment_url
-            ) VALUES ($1, $2, $3, $4, $5)
-            RETURNING *`,
-            [ticket_id, sender_user_id, sender_type, message_text, attachment_url]
-        );
-        return res.rows[0];
+        const client = await db.pool.connect();
+        try {
+            await client.query("BEGIN");
+            const res = await client.query(
+                `INSERT INTO support_ticket_messages (
+                    ticket_id, sender_user_id, sender_type, message_text, attachment_url
+                ) VALUES ($1, $2, $3, $4, $5)
+                RETURNING *`,
+                [ticket_id, sender_user_id, sender_type, message_text, attachment_url]
+            );
+            await client.query(
+                "UPDATE support_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = $1",
+                [ticket_id]
+            );
+            await client.query("COMMIT");
+            return res.rows[0];
+        } catch (err) {
+            await client.query("ROLLBACK");
+            throw err;
+        } finally {
+            client.release();
+        }
     },
 
     async updateTicketStatus(ticketId, status, agentId = null) {

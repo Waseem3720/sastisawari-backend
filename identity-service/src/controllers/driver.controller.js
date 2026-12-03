@@ -23,11 +23,13 @@ const DriverController = {
             });
 
             // Upsert driver profile
-            const profile = await DriverModel.createOrUpdateProfile(req.user.id, {
+            let profile = await DriverModel.createOrUpdateProfile(req.user.id, {
                 cnic_number: formattedCNIC,
                 license_number,
                 license_expiry_date
             });
+            const autoApproved = await DriverModel.evaluateAutoApproval(req.user.id);
+            if (autoApproved) profile = autoApproved;
 
             return success(res, "Driver profile updated successfully", profile);
         } catch (err) {
@@ -66,6 +68,7 @@ const DriverController = {
                 document_url,
                 expiry_date
             });
+            await DriverModel.evaluateAutoApproval(req.user.id);
 
             return success(res, `${document_type} uploaded successfully`, doc);
         } catch (err) {
@@ -95,6 +98,7 @@ const DriverController = {
                 color,
                 model_year: parseInt(model_year, 10)
             });
+            await DriverModel.evaluateAutoApproval(req.user.id);
 
             return success(res, "Vehicle registered successfully", vehicle);
         } catch (err) {

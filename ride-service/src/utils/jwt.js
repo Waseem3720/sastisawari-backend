@@ -9,6 +9,9 @@ if (missing.length) {
 
 const JWT_SECRET = process.env.JWT_SECRET;
 const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET;
+const INTERNAL_ISSUER = "sastisawari-ride-service";
+const INTERNAL_ISSUERS = ["sastisawari-ride-service", "sastisawari-location-service"];
+const INTERNAL_AUDIENCE = "sastisawari-internal";
 
 function verifyToken(token) {
     return jwt.verify(token, JWT_SECRET);
@@ -18,7 +21,28 @@ function verifyAdminToken(token) {
     return jwt.verify(token, ADMIN_JWT_SECRET);
 }
 
+function signInternalServiceToken() {
+    return jwt.sign(
+        { internal_service: "ride-service" },
+        ADMIN_JWT_SECRET,
+        {
+            issuer: INTERNAL_ISSUER,
+            audience: INTERNAL_AUDIENCE,
+            expiresIn: "60s"
+        }
+    );
+}
+
+function verifyInternalServiceToken(token) {
+    return jwt.verify(token, ADMIN_JWT_SECRET, {
+        issuer: INTERNAL_ISSUERS,
+        audience: INTERNAL_AUDIENCE
+    });
+}
+
 module.exports = {
     verifyToken,
-    verifyAdminToken
+    verifyAdminToken,
+    signInternalServiceToken,
+    verifyInternalServiceToken
 };

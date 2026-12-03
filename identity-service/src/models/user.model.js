@@ -19,8 +19,31 @@ const UserModel = {
 
     async findByEmail(email) {
         const res = await db.query(
-            "SELECT * FROM users WHERE email = $1",
+            "SELECT * FROM users WHERE LOWER(email) = LOWER($1)",
             [email]
+        );
+        return res.rows[0] || null;
+    },
+
+    async findByGoogleSub(googleSub) {
+        const res = await db.query(
+            "SELECT * FROM users WHERE google_sub = $1",
+            [googleSub]
+        );
+        return res.rows[0] || null;
+    },
+
+    async linkGoogleAccount(id, { google_sub, full_name = null, avatar_url = null }) {
+        const res = await db.query(
+            `UPDATE users
+             SET google_sub = $2,
+                 is_email_verified = TRUE,
+                 full_name = COALESCE(full_name, $3),
+                 avatar_url = COALESCE(avatar_url, $4),
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1
+             RETURNING *`,
+            [id, google_sub, full_name, avatar_url]
         );
         return res.rows[0] || null;
     },
@@ -33,13 +56,38 @@ const UserModel = {
         return res.rows[0] || null;
     },
 
-    async createUser({ phone_number, full_name, email, referral_code, referred_by_user_id, primary_role = "passenger" }) {
+    async createUser({
+        phone_number = null,
+        full_name = null,
+        email = null,
+        google_sub = null,
+        avatar_url = null,
+        auth_provider = "phone",
+        is_phone_verified = true,
+        is_email_verified = false,
+        referral_code,
+        referred_by_user_id = null,
+        primary_role = "passenger"
+    }) {
         const res = await db.query(
             `INSERT INTO users (
-                phone_number, full_name, email, referral_code, referred_by_user_id, primary_role, is_phone_verified
-            ) VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                phone_number, full_name, email, google_sub, avatar_url, auth_provider,
+                referral_code, referred_by_user_id, primary_role, is_phone_verified, is_email_verified
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             RETURNING *`,
-            [phone_number, full_name || null, email || null, referral_code, referred_by_user_id || null, primary_role]
+            [
+                phone_number || null,
+                full_name || null,
+                email || null,
+                google_sub || null,
+                avatar_url || null,
+                auth_provider || "phone",
+                referral_code,
+                referred_by_user_id || null,
+                primary_role,
+                Boolean(is_phone_verified),
+                Boolean(is_email_verified)
+            ]
         );
         return res.rows[0];
     },

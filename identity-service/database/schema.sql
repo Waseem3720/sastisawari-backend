@@ -45,8 +45,11 @@ EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    phone_number VARCHAR(15) UNIQUE NOT NULL,      -- +923001234567 format
+    phone_number VARCHAR(15) UNIQUE,               -- +923001234567 format (nullable for Google OAuth sign-in)
     email VARCHAR(255) UNIQUE,
+    google_sub VARCHAR(255) UNIQUE,                -- Verified Google OpenID Connect 'sub' identifier
+    auth_provider VARCHAR(30) DEFAULT 'phone',     -- 'phone', 'google', 'admin'
+    is_email_verified BOOLEAN DEFAULT FALSE,
     full_name VARCHAR(100),
     avatar_url VARCHAR(500),
     gender gender_enum,
@@ -64,6 +67,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone_number);
+CREATE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub);
 CREATE INDEX IF NOT EXISTS idx_users_referral_code ON users(referral_code);
 CREATE INDEX IF NOT EXISTS idx_users_driver_verified ON users(is_driver_verified) WHERE primary_role = 'driver';
 

@@ -7,5 +7,8 @@ const { authMiddleware } = require("../middleware/auth.middleware");
 router.get("/wallet/balance", authMiddleware, WalletController.getBalance);
 router.get("/wallet/transactions", authMiddleware, WalletController.getTransactions);
 router.post("/wallet/topup", authMiddleware, WalletController.topupWallet);
+router.post("/wallet/topup/initiate", authMiddleware, WalletController.initiateTopup);
+router.get("/wallet/topup/:txnRef/status", authMiddleware, WalletController.inquireTopupStatus);
+router.post("/wallet/topup/callback/:gateway", WalletController.handleGatewayCallback);
 
 module.exports = router;

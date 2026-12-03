@@ -1,3 +1,4 @@
+const db = require("../config/db");
 const LoyaltyModel = require("../models/loyalty.model");
 const WalletModel = require("../models/wallet.model");
 const SettingsModel = require("../models/settings.model");
@@ -50,17 +51,29 @@ const LoyaltyController = {
                 return error(res, `At least ${rate} points are required to redeem Rs 1`, 400);
             }
 
-            // Deduct points
-            const updatedAccount = await LoyaltyModel.redeemPoints(req.user.id, pointsToRedeem);
-
-            // Credit wallet
-            const walletResult = await WalletModel.modifyBalance({
-                userId: req.user.id,
-                amount: walletCreditAmount,
-                txn_type: "credit",
-                category: "loyalty_conversion",
-                description: `Converted ${pointsToRedeem} loyalty points into Rs ${walletCreditAmount}`
-            });
+            // Deduct points and credit wallet atomically
+            const client = await db.pool.connect();
+            let updatedAccount;
+            let walletResult;
+            try {
+                await client.query("BEGIN");
+                updatedAccount = await LoyaltyModel.redeemPoints(req.user.id, pointsToRedeem, client);
+                walletResult = await WalletModel.modifyBalance({
+                    userId: req.user.id,
+                    user_type: "passenger",
+                    amount: walletCreditAmount,
+                    txn_type: "credit",
+                    category: "loyalty_conversion",
+                    description: `Converted ${pointsToRedeem} loyalty points into Rs ${walletCreditAmount}`,
+                    client
+                });
+                await client.query("COMMIT");
+            } catch (txErr) {
+                await client.query("ROLLBACK").catch(() => {});
+                throw txErr;
+            } finally {
+                client.release();
+            }
 
             return success(res, `Redeemed ${pointsToRedeem} points for Rs ${walletCreditAmount} wallet credit!`, {
                 remaining_points: updatedAccount.points_balance,

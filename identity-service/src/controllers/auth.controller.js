@@ -5,6 +5,11 @@ const DriverModel = require("../models/driver.model");
 const { formatPakistaniPhone, isValidOTP } = require("../validators/auth.validator");
 const { generateToken } = require("../utils/jwt");
 const { generateReferralCode } = require("../utils/password");
+const { loadDecryptedSetting } = require("../utils/providerSettings");
+const {
+    GOOGLE_GENERAL_KEY,
+    authenticateGoogleCredential
+} = require("../utils/googleOAuth");
 const { success, error } = require("../utils/response");
 
 const WHATSAPP_OTP_SETTINGS_KEY = "sasti-sawari-whatsapp-otp";
@@ -23,18 +28,13 @@ const WHATSAPP_OTP_SETTINGS_KEY = "sasti-sawari-whatsapp-otp";
 })();
 
 async function getOtpSettings() {
-    const res = await db.query(
-        "SELECT value FROM dashboard_settings WHERE key = $1 LIMIT 1",
-        [WHATSAPP_OTP_SETTINGS_KEY]
-    );
+    const value = await loadDecryptedSetting(WHATSAPP_OTP_SETTINGS_KEY);
 
-    if (!res.rows[0] || !res.rows[0].value) {
+    if (!value) {
         const err = new Error("WhatsApp OTP settings are not configured in Dashboard Settings.");
         err.statusCode = 503;
         throw err;
     }
-
-    const value = res.rows[0].value;
     if (!value.enabled) {
         const err = new Error("WhatsApp OTP is disabled in Dashboard Settings.");
         err.statusCode = 503;
@@ -43,6 +43,7 @@ async function getOtpSettings() {
 
     const accessToken = String(value.accessToken || "").trim();
     const phoneNumberId = String(value.phoneNumberId || "").trim();
+    const businessAccountId = String(value.businessAccountId || "").trim();
     const templateName = String(value.templateName || "").trim();
     const templateLanguage = String(value.templateLanguage || "").trim();
     const graphVersion = String(value.graphVersion || "").trim();
@@ -65,15 +66,33 @@ async function getOtpSettings() {
     return {
         accessToken,
         phoneNumberId,
+        businessAccountId,
         templateName,
         templateLanguage,
         graphVersion,
-        expiryMinutes
+        expiryMinutes,
+        includeUrlButton: value.includeUrlButton
     };
 }
 
 async function sendWhatsAppOtp(phone, otp, settings) {
-    const endpoint = `https://graph.facebook.com/${settings.graphVersion}/${settings.phoneNumberId}/messages`;
+    const graphBase = (process.env.WHATSAPP_API_BASE_URL || "https://graph.facebook.com").replace(/\/+$/, "");
+    const endpoint = `${graphBase}/${settings.graphVersion}/${settings.phoneNumberId}/messages`;
+    const components = [
+        {
+            type: "body",
+            parameters: [{ type: "text", text: otp }]
+        }
+    ];
+    if (settings.includeUrlButton !== false) {
+        components.push({
+            type: "button",
+            sub_type: "url",
+            index: "0",
+            parameters: [{ type: "text", text: otp }]
+        });
+    }
+
     const response = await fetch(endpoint, {
         method: "POST",
         headers: {
@@ -87,18 +106,7 @@ async function sendWhatsAppOtp(phone, otp, settings) {
             template: {
                 name: settings.templateName,
                 language: { code: settings.templateLanguage },
-                components: [
-                    {
-                        type: "body",
-                        parameters: [{ type: "text", text: otp }]
-                    },
-                    {
-                        type: "button",
-                        sub_type: "url",
-                        index: "0",
-                        parameters: [{ type: "text", text: otp }]
-                    }
-                ]
+                components
             }
         }),
         signal: AbortSignal.timeout(10000)
@@ -110,6 +118,8 @@ async function sendWhatsAppOtp(phone, otp, settings) {
         err.statusCode = 502;
         throw err;
     }
+
+    return response.json().catch(() => ({}));
 }
 
 const AuthController = {
@@ -309,6 +319,119 @@ const AuthController = {
             });
         } catch (err) {
             return error(res, err.message, 500);
+        }
+    },
+
+    // GET /api/v1/auth/config — safe public OAuth client ID & active auth providers (no secrets)
+    async getAuthConfig(req, res) {
+        try {
+            const general = await loadDecryptedSetting(GOOGLE_GENERAL_KEY);
+            const clientId = String(general?.clientId || "").trim();
+            const googleEnabled = Boolean(clientId) && general?.googleEnabled !== false;
+
+            return success(res, "Public authentication configuration retrieved", {
+                whatsapp_otp_supported: true,
+                google: {
+                    enabled: googleEnabled,
+                    client_id: googleEnabled ? clientId : null,
+                    android_client_id: googleEnabled && general?.androidClientId ? String(general.androidClientId).trim() : null,
+                    ios_client_id: googleEnabled && general?.iosClientId ? String(general.iosClientId).trim() : null,
+                    redirect_uri: googleEnabled && general?.redirectUri ? String(general.redirectUri).trim() : null
+                }
+            });
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    },
+
+    // POST /api/v1/auth/google — Passenger/Driver Google OAuth Sign-In (verifies real Google ID token / auth code)
+    async googleLogin(req, res) {
+        try {
+            const { id_token, code, redirect_uri, initial_role = "passenger", referral_code } = req.body || {};
+            if (!id_token && !code) {
+                return error(res, "Google id_token or authorization code is required", 400);
+            }
+            if (!["passenger", "driver"].includes(initial_role)) {
+                return error(res, "Invalid role. Only 'passenger' or 'driver' registration is allowed.", 400);
+            }
+
+            const googleProfile = await authenticateGoogleCredential({ id_token, code, redirect_uri });
+
+            let user = await UserModel.findByGoogleSub(googleProfile.sub);
+            let isNewUser = false;
+
+            if (!user) {
+                const emailMatch = await UserModel.findByEmail(googleProfile.email);
+                if (emailMatch) {
+                    if (!["passenger", "driver"].includes(emailMatch.primary_role)) {
+                        return error(res, "Administrative accounts must sign in through the Admin Login portal", 403);
+                    }
+                    user = await UserModel.linkGoogleAccount(emailMatch.id, {
+                        google_sub: googleProfile.sub,
+                        full_name: googleProfile.name,
+                        avatar_url: googleProfile.picture
+                    });
+                }
+            }
+
+            if (user && user.status !== "active") {
+                return error(res, `Account is ${user.status}. Please contact support.`, 403);
+            }
+
+            if (!user) {
+                isNewUser = true;
+                let referrerUserId = null;
+                if (referral_code) {
+                    const referrer = await UserModel.findByReferralCode(String(referral_code).trim().toUpperCase());
+                    if (referrer) referrerUserId = referrer.id;
+                }
+
+                user = await UserModel.createUser({
+                    phone_number: null,
+                    email: googleProfile.email,
+                    google_sub: googleProfile.sub,
+                    full_name: googleProfile.name,
+                    avatar_url: googleProfile.picture,
+                    auth_provider: "google",
+                    is_phone_verified: false,
+                    is_email_verified: true,
+                    referral_code: generateReferralCode(),
+                    referred_by_user_id: referrerUserId,
+                    primary_role: initial_role
+                });
+
+                if (referrerUserId && initial_role === "driver") {
+                    await DriverModel.addReferralClosure(referrerUserId, user.id);
+                }
+            }
+
+            const token = generateToken({
+                id: user.id,
+                phone: user.phone_number || null,
+                primary_role: user.primary_role,
+                is_driver_verified: user.is_driver_verified
+            });
+
+            return success(res, isNewUser ? "Google account registered successfully" : "Signed in with Google successfully", {
+                token,
+                user: {
+                    id: user.id,
+                    phone_number: user.phone_number,
+                    full_name: user.full_name,
+                    email: user.email,
+                    avatar_url: user.avatar_url,
+                    primary_role: user.primary_role,
+                    is_phone_verified: user.is_phone_verified,
+                    is_email_verified: user.is_email_verified,
+                    is_driver_verified: user.is_driver_verified,
+                    referral_code: user.referral_code,
+                    rating_avg: user.rating_avg,
+                    total_trips_completed: user.total_trips_completed
+                },
+                is_new_user: isNewUser
+            });
+        } catch (err) {
+            return error(res, err.message, err.statusCode || 500);
         }
     }
 };

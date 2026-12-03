@@ -1,6 +1,8 @@
 const UserModel = require("../models/user.model");
 const { success, error } = require("../utils/response");
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 const UserController = {
     // PUT /api/v1/users/profile
     async updateProfile(req, res) {
@@ -56,7 +58,10 @@ const UserController = {
     // DELETE /api/v1/users/emergency-contacts/:id
     async deleteEmergencyContact(req, res) {
         try {
-            const contactId = req.params.id;
+            const contactId = String(req.params.id || "").trim();
+            if (!UUID_REGEX.test(contactId)) {
+                return error(res, "Valid emergency contact ID UUID is required", 400);
+            }
             const deleted = await UserModel.deleteEmergencyContact(req.user.id, contactId);
 
             if (!deleted) {
