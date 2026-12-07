@@ -4,6 +4,45 @@ const { success, error } = require("../utils/response");
 
 const ACTIVE_TRIP_STATUSES = new Set(["accepted", "arrived", "ongoing"]);
 
+function parseLatLngPair(raw, fieldName) {
+    const parts = String(raw || "").split(",").map((s) => s.trim());
+    if (parts.length !== 2) {
+        const err = new Error(`${fieldName} must be in 'lat,lng' format`);
+        err.statusCode = 400;
+        throw err;
+    }
+    const lat = Number(parts[0]);
+    const lng = Number(parts[1]);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
+        const err = new Error(`${fieldName} contains invalid latitude or longitude coordinates`);
+        err.statusCode = 400;
+        throw err;
+    }
+    return { lat, lng };
+}
+
+function parseWaypoints(raw) {
+    if (!raw) return [];
+    return String(raw)
+        .split("|")
+        .map((chunk) => chunk.trim())
+        .filter(Boolean)
+        .map((chunk) => parseLatLngPair(chunk, "waypoints"));
+}
+
+async function resolveActiveMapProvider() {
+    const cfg = (await fetchMapConfig()) || {};
+    if (cfg.enabled === false) {
+        const err = new Error("Map services are disabled in Dashboard Settings");
+        err.statusCode = 503;
+        throw err;
+    }
+    return {
+        cfg,
+        mapType: cfg.mapType === "Google Map" ? "Google Map" : "Mapbox"
+    };
+}
+
 const LocationController = {
     // POST /api/v1/location/ping (Driver app sends real-time GPS telemetry)
     async pingLocation(req, res) {
@@ -158,19 +197,16 @@ const LocationController = {
                 return error(res, "address or latlng query parameter is required", 400);
             }
 
-            const cfg = (await fetchMapConfig()) || {};
-            if (cfg.enabled === false) {
-                return error(res, "Map services are disabled in Dashboard Settings", 503);
-            }
-            const mapType = String(cfg.mapType || "Google Map");
+            const { cfg, mapType } = await resolveActiveMapProvider();
 
             if (mapType === "Google Map") {
                 const key = String(cfg.googleServerKey || cfg.googleKey || "").trim();
                 if (!key) return error(res, "Google Maps API key is not configured in Dashboard Settings", 503);
                 const base = (process.env.GOOGLE_MAPS_API_BASE_URL || "https://maps.googleapis.com").replace(/\/+$/, "");
+                const coords = address ? null : parseLatLngPair(latlng, "latlng");
                 const qs = address
-                    ? `address=${encodeURIComponent(String(address))}`
-                    : `latlng=${encodeURIComponent(String(latlng))}`;
+                    ? `address=${encodeURIComponent(String(address).trim())}`
+                    : `latlng=${encodeURIComponent(`${coords.lat},${coords.lng}`)}`;
                 const gRes = await fetch(`${base}/maps/api/geocode/json?${qs}&key=${encodeURIComponent(key)}`, {
                     signal: AbortSignal.timeout(8000)
                 });
@@ -181,46 +217,54 @@ const LocationController = {
                 return success(res, "Geocoding result retrieved", { provider: "Google Map", results: data.results || [] });
             }
 
-            if (mapType === "Mapbox") {
-                const token = String(cfg.mapboxToken || "").trim();
-                if (!token) return error(res, "Mapbox token is not configured in Dashboard Settings", 503);
-                const base = (process.env.MAPBOX_API_BASE_URL || "https://api.mapbox.com").replace(/\/+$/, "");
-                const query = encodeURIComponent(String(address || latlng));
-                const mRes = await fetch(`${base}/geocoding/v5/mapbox.places/${query}.json?access_token=${encodeURIComponent(token)}`, {
-                    signal: AbortSignal.timeout(8000)
-                });
-                const data = await mRes.json().catch(() => ({}));
-                if (!mRes.ok) {
-                    return error(res, `Mapbox Geocoding error: ${data.message || mRes.status}`, 502);
-                }
-                return success(res, "Geocoding result retrieved", { provider: "Mapbox", features: data.features || [] });
+            const token = String(cfg.mapboxToken || "").trim();
+            if (!token) return error(res, "Mapbox token is not configured in Dashboard Settings", 503);
+            const base = (process.env.MAPBOX_API_BASE_URL || "https://api.mapbox.com").replace(/\/+$/, "");
+
+            // Mapbox forward search uses encoded address text; reverse lookup requires literal lng,lat order
+            let querySegment;
+            if (latlng && !address) {
+                const { lat, lng } = parseLatLngPair(latlng, "latlng");
+                querySegment = `${lng},${lat}`;
+            } else {
+                querySegment = encodeURIComponent(String(address).trim());
             }
 
-            return error(res, `Server-side geocoding requires Google Map or Mapbox configured in Dashboard (current: ${mapType})`, 503);
+            const mRes = await fetch(
+                `${base}/geocoding/v5/mapbox.places/${querySegment}.json?access_token=${encodeURIComponent(token)}`,
+                { signal: AbortSignal.timeout(8000) }
+            );
+            const data = await mRes.json().catch(() => ({}));
+            if (!mRes.ok) {
+                return error(res, `Mapbox Geocoding error: ${data.message || mRes.status}`, 502);
+            }
+            return success(res, "Geocoding result retrieved", { provider: "Mapbox", features: data.features || [] });
         } catch (err) {
             return error(res, err.message, err.statusCode || 500);
         }
     },
 
-    // GET /api/v1/location/directions?origin=lat,lng&destination=lat,lng
+    // GET /api/v1/location/directions?origin=lat,lng&destination=lat,lng(&waypoints=lat,lng|lat,lng)
     async directions(req, res) {
         try {
-            const { origin, destination } = req.query;
+            const { origin, destination, waypoints } = req.query;
             if (!origin || !destination) {
                 return error(res, "origin and destination query parameters are required", 400);
             }
 
-            const cfg = (await fetchMapConfig()) || {};
-            if (cfg.enabled === false) {
-                return error(res, "Map services are disabled in Dashboard Settings", 503);
-            }
-            const mapType = String(cfg.mapType || "Google Map");
+            const { cfg, mapType } = await resolveActiveMapProvider();
+            const o = parseLatLngPair(origin, "origin");
+            const d = parseLatLngPair(destination, "destination");
+            const wpList = parseWaypoints(waypoints);
 
             if (mapType === "Google Map") {
                 const key = String(cfg.googleServerKey || cfg.googleKey || "").trim();
                 if (!key) return error(res, "Google Maps API key is not configured in Dashboard Settings", 503);
                 const base = (process.env.GOOGLE_MAPS_API_BASE_URL || "https://maps.googleapis.com").replace(/\/+$/, "");
-                const url = `${base}/maps/api/directions/json?origin=${encodeURIComponent(String(origin))}&destination=${encodeURIComponent(String(destination))}&key=${encodeURIComponent(key)}`;
+                const wpParam = wpList.length
+                    ? `&waypoints=${encodeURIComponent(wpList.map((w) => `${w.lat},${w.lng}`).join("|"))}`
+                    : "";
+                const url = `${base}/maps/api/directions/json?origin=${encodeURIComponent(`${o.lat},${o.lng}`)}&destination=${encodeURIComponent(`${d.lat},${d.lng}`)}${wpParam}&key=${encodeURIComponent(key)}`;
                 const gRes = await fetch(url, { signal: AbortSignal.timeout(8000) });
                 const data = await gRes.json().catch(() => ({}));
                 if (!gRes.ok || (data.status && !["OK", "ZERO_RESULTS"].includes(data.status))) {
@@ -229,22 +273,20 @@ const LocationController = {
                 return success(res, "Directions retrieved", { provider: "Google Map", routes: data.routes || [] });
             }
 
-            if (mapType === "Mapbox") {
-                const token = String(cfg.mapboxToken || "").trim();
-                if (!token) return error(res, "Mapbox token is not configured in Dashboard Settings", 503);
-                const base = (process.env.MAPBOX_API_BASE_URL || "https://api.mapbox.com").replace(/\/+$/, "");
-                const coords = `${encodeURIComponent(String(origin))};${encodeURIComponent(String(destination))}`;
-                const mRes = await fetch(`${base}/directions/v5/mapbox/driving/${coords}?geometries=geojson&access_token=${encodeURIComponent(token)}`, {
-                    signal: AbortSignal.timeout(8000)
-                });
-                const data = await mRes.json().catch(() => ({}));
-                if (!mRes.ok) {
-                    return error(res, `Mapbox Directions error: ${data.message || mRes.status}`, 502);
-                }
-                return success(res, "Directions retrieved", { provider: "Mapbox", routes: data.routes || [] });
-            }
+            const token = String(cfg.mapboxToken || "").trim();
+            if (!token) return error(res, "Mapbox token is not configured in Dashboard Settings", 503);
+            const base = (process.env.MAPBOX_API_BASE_URL || "https://api.mapbox.com").replace(/\/+$/, "");
+            const coords = [o, ...wpList, d].map((p) => `${p.lng},${p.lat}`).join(";");
 
-            return error(res, `Server-side directions requires Google Map or Mapbox configured in Dashboard (current: ${mapType})`, 503);
+            const mRes = await fetch(
+                `${base}/directions/v5/mapbox/driving/${coords}?geometries=geojson&overview=full&steps=true&access_token=${encodeURIComponent(token)}`,
+                { signal: AbortSignal.timeout(8000) }
+            );
+            const data = await mRes.json().catch(() => ({}));
+            if (!mRes.ok) {
+                return error(res, `Mapbox Directions error: ${data.message || mRes.status}`, 502);
+            }
+            return success(res, "Directions retrieved", { provider: "Mapbox", routes: data.routes || [] });
         } catch (err) {
             return error(res, err.message, err.statusCode || 500);
         }

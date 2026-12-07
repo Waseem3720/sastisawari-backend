@@ -1,4 +1,3 @@
-const crypto = require("crypto");
 const db = require("../config/db");
 const SOSModel = require("../models/sos.model");
 const NotificationModel = require("../models/notification.model");
@@ -18,17 +17,23 @@ const enumStatus = (value) => String(value || "").trim().toLowerCase().replace(/
 async function loadSosProviders() {
     const [sosRes, telRes] = await Promise.all([
         db.query("SELECT * FROM sos_settings ORDER BY updated_at DESC LIMIT 1").catch(() => ({ rows: [] })),
-        db.query("SELECT provider, provider_account_sid, provider_auth_token, virtual_proxy_phone, COALESCE(is_active, TRUE) AS is_active FROM telephony_settings ORDER BY updated_at DESC LIMIT 1").catch(() => ({ rows: [] }))
+        db.query(
+            "SELECT provider, provider_account_sid, provider_auth_token, virtual_proxy_phone, COALESCE(is_active, TRUE) AS is_active FROM telephony_settings WHERE provider = 'twilio' ORDER BY updated_at DESC LIMIT 1"
+        ).catch(() => ({ rows: [] }))
     ]);
     const rawSos = sosRes.rows[0] || null;
     const rawTel = telRes.rows[0] || null;
+
+    const sosSid = String(rawSos?.twilio_account_sid || "").trim();
+    const sosToken = decryptSecret(rawSos?.twilio_auth_token);
+    const telSid = rawTel && rawTel.is_active !== false ? String(rawTel.provider_account_sid || "").trim() : "";
+    const telToken = rawTel && rawTel.is_active !== false ? decryptSecret(rawTel.provider_auth_token) : "";
+
     return {
-        sos: rawSos ? { ...rawSos, webhook_secret: decryptSecret(rawSos.webhook_secret) } : null,
-        twilio: rawTel && rawTel.is_active !== false && rawTel.provider === "twilio" ? {
-            accountSid: String(rawTel.provider_account_sid || "").trim(),
-            authToken: decryptSecret(rawTel.provider_auth_token),
-            proxyPhone: String(rawTel.virtual_proxy_phone || "").trim()
-        } : null
+        isActive: rawSos ? rawSos.is_active !== false : true,
+        accountSid: sosSid || telSid,
+        authToken: sosToken || telToken,
+        twilioFrom: String(rawSos?.twilio_from_number || rawTel?.virtual_proxy_phone || "").trim()
     };
 }
 
@@ -48,17 +53,23 @@ async function dispatchEmergencyContactAlerts({ alert, callerUserId, sosType }) 
 
     const callerName = context.user?.full_name || context.user?.phone_number || "SastiSawari User";
     const bodyText = `EMERGENCY SOS (${sosType.toUpperCase()}): ${callerName} needs help. Live location: ${alert.google_maps_url}`;
-    const wa = context.whatsapp_settings;
-    const { sos: sosCfg, twilio: twilioCfg } = await loadSosProviders();
+    const { isActive, accountSid, authToken, twilioFrom } = await loadSosProviders();
 
-    if (sosCfg && sosCfg.is_active === false) {
-        return { attempted: contacts.length, sent: 0, queued: 0, failed: contacts.length, error: "SOS notification dispatch is disabled in Dashboard Settings" };
+    if (!isActive) {
+        return {
+            attempted: contacts.length,
+            sent: 0,
+            queued: 0,
+            failed: contacts.length,
+            error: "SOS notification dispatch is disabled in Dashboard Settings"
+        };
     }
 
-    const preferredChannel = String(sosCfg?.channel || "auto").toLowerCase();
-    const webhookUrl = String(sosCfg?.webhook_url || process.env.SOS_ALERT_WEBHOOK_URL || "").trim();
-    const webhookSecret = String(sosCfg?.webhook_secret || "").trim();
-    const twilioFrom = String(sosCfg?.twilio_from_number || twilioCfg?.proxyPhone || "").trim();
+    const twilioConfigured = Boolean(accountSid && authToken && twilioFrom);
+    const smsBase = (process.env.TWILIO_API_BASE_URL || "https://api.twilio.com").replace(/\/+$/, "");
+    const authHeader = twilioConfigured
+        ? `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString("base64")}`
+        : "";
 
     let sent = 0;
     const queued = 0;
@@ -68,85 +79,10 @@ async function dispatchEmergencyContactAlerts({ alert, callerUserId, sosType }) 
         let deliveryStatus = "failed";
         let providerResponseId = null;
         let dispatchError = null;
-        let channel = "sms";
 
-        const useWebhook = (preferredChannel === "webhook" || (preferredChannel === "auto" && Boolean(webhookUrl))) && Boolean(webhookUrl);
-        const useWhatsApp = (preferredChannel === "whatsapp" || (preferredChannel === "auto" && !useWebhook))
-            && Boolean(wa && wa.enabled && wa.accessToken && wa.phoneNumberId);
-        const useTwilioSms = (preferredChannel === "twilio_sms" || (preferredChannel === "auto" && !useWebhook && !useWhatsApp))
-            && Boolean(twilioCfg?.accountSid && twilioCfg?.authToken && twilioFrom);
-
-        if (useWebhook) {
+        if (twilioConfigured) {
             try {
-                const payloadObj = {
-                    to: contact.phone_number,
-                    contact_name: contact.contact_name,
-                    caller_name: callerName,
-                    sos_type: sosType,
-                    google_maps_url: alert.google_maps_url,
-                    message: bodyText
-                };
-                const rawJson = JSON.stringify(payloadObj);
-                const headers = { "Content-Type": "application/json" };
-                if (webhookSecret) {
-                    headers["X-SOS-Signature"] = crypto.createHmac("sha256", webhookSecret).update(rawJson).digest("hex");
-                }
-                const res = await fetch(webhookUrl, {
-                    method: "POST",
-                    headers,
-                    body: rawJson,
-                    signal: AbortSignal.timeout(5000)
-                });
-                if (!res.ok) {
-                    throw new Error(`SOS webhook returned ${res.status}`);
-                }
-                const data = await res.json().catch(() => ({}));
-                deliveryStatus = "sent";
-                providerResponseId = data?.id || data?.sid || null;
-                sent += 1;
-            } catch (err) {
-                deliveryStatus = "failed";
-                dispatchError = err.message;
-                failed += 1;
-            }
-        } else if (useWhatsApp) {
-            channel = "whatsapp";
-            try {
-                const graphBase = (process.env.WHATSAPP_API_BASE_URL || "https://graph.facebook.com").replace(/\/+$/, "");
-                const endpoint = `${graphBase}/${wa.graphVersion || "v19.0"}/${wa.phoneNumberId}/messages`;
-                const waRes = await fetch(endpoint, {
-                    method: "POST",
-                    headers: {
-                        "Authorization": `Bearer ${wa.accessToken}`,
-                        "Content-Type": "application/json"
-                    },
-                    body: JSON.stringify({
-                        messaging_product: "whatsapp",
-                        to: String(contact.phone_number).replace(/^\+/, ""),
-                        type: "text",
-                        text: { body: bodyText }
-                    }),
-                    signal: AbortSignal.timeout(5000)
-                });
-                if (!waRes.ok) {
-                    const errTxt = await waRes.text().catch(() => "");
-                    throw new Error(`WhatsApp SOS API ${waRes.status}: ${errTxt}`);
-                }
-                const waJson = await waRes.json().catch(() => ({}));
-                deliveryStatus = "sent";
-                providerResponseId = waJson?.messages?.[0]?.id || null;
-                sent += 1;
-            } catch (err) {
-                deliveryStatus = "failed";
-                dispatchError = err.message;
-                failed += 1;
-            }
-        } else if (useTwilioSms) {
-            channel = "sms";
-            try {
-                const smsBase = (process.env.TWILIO_API_BASE_URL || "https://api.twilio.com").replace(/\/+$/, "");
-                const authHeader = `Basic ${Buffer.from(`${twilioCfg.accountSid}:${twilioCfg.authToken}`).toString("base64")}`;
-                const smsRes = await fetch(`${smsBase}/2010-04-01/Accounts/${twilioCfg.accountSid}/Messages.json`, {
+                const smsRes = await fetch(`${smsBase}/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/Messages.json`, {
                     method: "POST",
                     headers: {
                         "Authorization": authHeader,
@@ -173,13 +109,13 @@ async function dispatchEmergencyContactAlerts({ alert, callerUserId, sosType }) 
             }
         } else {
             deliveryStatus = "failed";
-            dispatchError = "No active SOS alert provider configured (enable WhatsApp OTP, SOS Webhook, or Twilio SMS in Dashboard)";
+            dispatchError = "Twilio SMS credentials (Account SID, Auth Token, Sender Number) are not configured in Dashboard SOS Settings";
             failed += 1;
         }
 
         await NotificationModel.logNotification({
             recipient_user_id: callerUserId,
-            channel,
+            channel: "sms",
             title: "Emergency Contact SOS Alert",
             body: bodyText,
             delivery_status: deliveryStatus,

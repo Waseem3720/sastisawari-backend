@@ -231,7 +231,7 @@ CREATE INDEX IF NOT EXISTS idx_dashboard_resources_type ON dashboard_resources(r
 CREATE TABLE IF NOT EXISTS telephony_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     virtual_proxy_phone VARCHAR(30) NOT NULL,
-    provider VARCHAR(30) DEFAULT 'proxy_did',
+    provider VARCHAR(30) DEFAULT 'webhook',
     provider_account_sid VARCHAR(120),
     provider_auth_token TEXT,
     provider_service_sid VARCHAR(120),
@@ -245,10 +245,10 @@ CREATE TABLE IF NOT EXISTS telephony_settings (
 
 CREATE TABLE IF NOT EXISTS sos_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    channel VARCHAR(30) DEFAULT 'auto',           -- 'auto', 'whatsapp', 'webhook', 'twilio_sms'
+    channel VARCHAR(30) DEFAULT 'twilio_sms',
     emergency_number VARCHAR(30),
-    webhook_url VARCHAR(500),
-    webhook_secret TEXT,
+    twilio_account_sid VARCHAR(120),
+    twilio_auth_token TEXT,
     twilio_from_number VARCHAR(30),
     is_active BOOLEAN DEFAULT TRUE,
     last_tested_at TIMESTAMPTZ,

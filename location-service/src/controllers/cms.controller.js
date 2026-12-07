@@ -30,7 +30,7 @@ const CMSController = {
         try {
             const cfg = (await fetchMapConfig()) || {};
             const enabled = cfg.enabled !== false;
-            const mapType = String(cfg.mapType || "OSM Map");
+            const mapType = cfg.mapType === "Google Map" ? "Google Map" : "Mapbox";
 
             return success(res, "Map configuration retrieved", {
                 enabled,

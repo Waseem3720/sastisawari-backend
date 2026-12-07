@@ -42,18 +42,9 @@ router.get("/internal/users/:id/sos-dispatch-context", requireInternalService, a
             [userId]
         );
 
-        const wa = await loadDecryptedSetting("sasti-sawari-whatsapp-otp");
-
         return success(res, "SOS dispatch context retrieved", {
             user: userRes.rows[0],
-            emergency_contacts: contactsRes.rows,
-            whatsapp_settings: wa && wa.enabled ? {
-                enabled: true,
-                accessToken: wa.accessToken || "",
-                phoneNumberId: wa.phoneNumberId || "",
-                businessAccountId: wa.businessAccountId || "",
-                graphVersion: wa.graphVersion || "v19.0"
-            } : null
+            emergency_contacts: contactsRes.rows
         });
     } catch (err) {
         return error(res, err.message, 500);
@@ -63,8 +54,12 @@ router.get("/internal/users/:id/sos-dispatch-context", requireInternalService, a
 // GET /internal/settings/map — active decrypted Map provider credentials for Location Service
 router.get("/internal/settings/map", requireInternalService, async (req, res) => {
     try {
-        const mapCfg = await loadDecryptedSetting("sasti-sawari-map-settings");
-        return success(res, "Map settings retrieved", mapCfg || {});
+        const raw = (await loadDecryptedSetting("sasti-sawari-map-settings")) || {};
+        const mapCfg = {
+            ...raw,
+            mapType: raw.mapType === "Google Map" ? "Google Map" : "Mapbox"
+        };
+        return success(res, "Map settings retrieved", mapCfg);
     } catch (err) {
         return error(res, err.message, err.statusCode || 500);
     }

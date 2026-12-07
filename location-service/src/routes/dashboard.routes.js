@@ -3,10 +3,9 @@ const router = express.Router();
 const db = require("../config/db");
 const { adminAuthMiddleware, authMiddleware } = require("../middleware/auth.middleware");
 const { success, error } = require("../utils/response");
-const { randomUUID, createHmac } = require("crypto");
+const { randomUUID } = require("crypto");
 const { encryptSecret, decryptSecret, isMaskedPlaceholder } = require("../utils/secretCrypto");
 const { clearFcmTokenCache, getFcmAccessToken } = require("../utils/fcm");
-const { signInternalServiceToken } = require("../utils/jwt");
 
 const GENERIC = ["email-templates"];
 
@@ -26,14 +25,16 @@ const GENERIC = ["email-templates"];
         await db.query(`CREATE TABLE IF NOT EXISTS telephony_settings (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             virtual_proxy_phone VARCHAR(30) NOT NULL,
-            provider VARCHAR(30) DEFAULT 'proxy_did',
+            provider VARCHAR(30) DEFAULT 'webhook',
             provider_account_sid VARCHAR(120),
             provider_auth_token VARCHAR(255),
             provider_service_sid VARCHAR(120),
             provider_webhook_url VARCHAR(500),
             updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         )`);
-        await db.query("ALTER TABLE telephony_settings ADD COLUMN IF NOT EXISTS provider VARCHAR(30) DEFAULT 'proxy_did'");
+        await db.query("ALTER TABLE telephony_settings ADD COLUMN IF NOT EXISTS provider VARCHAR(30) DEFAULT 'webhook'");
+        await db.query("ALTER TABLE telephony_settings ALTER COLUMN provider SET DEFAULT 'webhook'");
+        await db.query("UPDATE telephony_settings SET provider = 'webhook' WHERE provider IS NULL OR provider NOT IN ('webhook', 'twilio')");
         await db.query("ALTER TABLE telephony_settings ADD COLUMN IF NOT EXISTS provider_account_sid VARCHAR(120)");
         await db.query("ALTER TABLE telephony_settings ADD COLUMN IF NOT EXISTS provider_auth_token TEXT");
         await db.query("ALTER TABLE telephony_settings ALTER COLUMN provider_auth_token TYPE TEXT");
@@ -64,10 +65,10 @@ const GENERIC = ["email-templates"];
         await db.query("ALTER TABLE fcm_settings ADD COLUMN IF NOT EXISTS last_test_error TEXT");
         await db.query(`CREATE TABLE IF NOT EXISTS sos_settings (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            channel VARCHAR(30) DEFAULT 'auto',
+            channel VARCHAR(30) DEFAULT 'twilio_sms',
             emergency_number VARCHAR(30),
-            webhook_url VARCHAR(500),
-            webhook_secret TEXT,
+            twilio_account_sid VARCHAR(120),
+            twilio_auth_token TEXT,
             twilio_from_number VARCHAR(30),
             is_active BOOLEAN DEFAULT TRUE,
             last_tested_at TIMESTAMPTZ,
@@ -75,6 +76,8 @@ const GENERIC = ["email-templates"];
             last_test_error TEXT,
             updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         )`);
+        await db.query("ALTER TABLE sos_settings ADD COLUMN IF NOT EXISTS twilio_account_sid VARCHAR(120)");
+        await db.query("ALTER TABLE sos_settings ADD COLUMN IF NOT EXISTS twilio_auth_token TEXT");
         await db.query(`CREATE TABLE IF NOT EXISTS device_tokens (
             user_id UUID PRIMARY KEY,
             role VARCHAR(20) NOT NULL,
@@ -609,11 +612,15 @@ router.post("/admin/settings/fcm/test", adminAuthMiddleware, async (req, res) =>
     }
 });
 
-// GET /api/v1/admin/settings/telephony — masked calling DID proxy & carrier config
+const normalizeTelephonyProvider = (value) =>
+    String(value || "").trim().toLowerCase() === "twilio" ? "twilio" : "webhook";
+
+// GET /api/v1/admin/settings/telephony — masked calling Carrier SIP Webhook & Twilio Proxy config
 router.get("/admin/settings/telephony", adminAuthMiddleware, async (req, res) => {
     try {
         const result = await db.query(
-            `SELECT virtual_proxy_phone, COALESCE(provider, 'proxy_did') AS provider,
+            `SELECT virtual_proxy_phone,
+                    CASE WHEN LOWER(COALESCE(provider, 'webhook')) = 'twilio' THEN 'twilio' ELSE 'webhook' END AS provider,
                     provider_account_sid, provider_service_sid, provider_webhook_url,
                     COALESCE(is_active, TRUE) AS is_active,
                     (provider_auth_token IS NOT NULL AND provider_auth_token <> '') AS has_provider_auth_token,
@@ -626,7 +633,7 @@ router.get("/admin/settings/telephony", adminAuthMiddleware, async (req, res) =>
             "Telephony settings retrieved",
             result.rows[0] || {
                 virtual_proxy_phone: "",
-                provider: "proxy_did",
+                provider: "webhook",
                 provider_account_sid: "",
                 provider_service_sid: "",
                 provider_webhook_url: "",
@@ -649,12 +656,10 @@ router.put("/admin/settings/telephony", adminAuthMiddleware, async (req, res) =>
         const proxyPhone = String(body.virtual_proxy_phone || "").trim();
         if (!proxyPhone) {
             await db.query("DELETE FROM telephony_settings");
-            return success(res, "Telephony settings cleared", { virtual_proxy_phone: "", provider: "proxy_did", is_active: true });
+            return success(res, "Telephony settings cleared", { virtual_proxy_phone: "", provider: "webhook", is_active: true });
         }
 
-        const provider = ["proxy_did", "twilio", "webhook"].includes(String(body.provider || "").trim().toLowerCase())
-            ? String(body.provider).trim().toLowerCase()
-            : "proxy_did";
+        const provider = normalizeTelephonyProvider(body.provider);
         const accountSid = body.provider_account_sid !== undefined ? String(body.provider_account_sid || "").trim() : null;
         const authToken = !isMaskedPlaceholder(body.provider_auth_token)
             ? encryptSecret(String(body.provider_auth_token).trim())
@@ -700,12 +705,12 @@ router.put("/admin/settings/telephony", adminAuthMiddleware, async (req, res) =>
     }
 });
 
-// POST /api/v1/admin/settings/telephony/test — test Twilio Proxy or carrier webhook connectivity
+// POST /api/v1/admin/settings/telephony/test — test Carrier SIP Webhook or Twilio Proxy connectivity
 router.post("/admin/settings/telephony/test", adminAuthMiddleware, async (req, res) => {
     try {
         const stored = (await db.query("SELECT * FROM telephony_settings ORDER BY updated_at DESC LIMIT 1")).rows[0] || {};
         const body = req.body || {};
-        const provider = String(body.provider || stored.provider || "proxy_did").trim().toLowerCase();
+        const provider = normalizeTelephonyProvider(body.provider || stored.provider);
         const proxyPhone = String(body.virtual_proxy_phone ?? stored.virtual_proxy_phone ?? "").trim();
 
         if (!proxyPhone) {
@@ -746,55 +751,50 @@ router.post("/admin/settings/telephony/test", adminAuthMiddleware, async (req, r
             });
         }
 
-        if (provider === "webhook") {
-            const webhookUrl = String(body.provider_webhook_url ?? stored.provider_webhook_url ?? "").trim();
-            if (!webhookUrl) return error(res, "Carrier provisioning webhook URL is required", 400);
-            new URL(webhookUrl);
-            const authToken = !isMaskedPlaceholder(body.provider_auth_token)
-                ? String(body.provider_auth_token).trim()
-                : decryptSecret(stored.provider_auth_token);
-            const headers = { "Content-Type": "application/json" };
-            if (authToken) headers.Authorization = `Bearer ${authToken}`;
+        const webhookUrl = String(body.provider_webhook_url ?? stored.provider_webhook_url ?? "").trim();
+        if (!webhookUrl) return error(res, "Carrier provisioning webhook URL is required", 400);
+        new URL(webhookUrl);
+        const authToken = !isMaskedPlaceholder(body.provider_auth_token)
+            ? String(body.provider_auth_token).trim()
+            : decryptSecret(stored.provider_auth_token);
+        const headers = { "Content-Type": "application/json" };
+        if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
-            const wRes = await fetch(webhookUrl, {
-                method: "POST",
-                headers,
-                body: JSON.stringify({ event: "telephony_connection_test", virtual_proxy_number: proxyPhone }),
-                signal: AbortSignal.timeout(8000)
-            });
-            if (!wRes.ok) {
-                const msg = `Carrier webhook returned HTTP ${wRes.status}`;
-                await db.query("UPDATE telephony_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'failed', last_test_error = $1", [msg]).catch(() => {});
-                return error(res, msg, 502);
-            }
-            await db.query("UPDATE telephony_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'connected', last_test_error = NULL").catch(() => {});
-            return success(res, "Carrier telephony webhook verified", { provider: "webhook", last_test_status: "connected" });
+        const wRes = await fetch(webhookUrl, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ event: "telephony_connection_test", virtual_proxy_number: proxyPhone }),
+            signal: AbortSignal.timeout(8000)
+        });
+        if (!wRes.ok) {
+            const msg = `Carrier webhook returned HTTP ${wRes.status}`;
+            await db.query("UPDATE telephony_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'failed', last_test_error = $1", [msg]).catch(() => {});
+            return error(res, msg, 502);
         }
-
         await db.query("UPDATE telephony_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'connected', last_test_error = NULL").catch(() => {});
-        return success(res, "Virtual Proxy DID validated", { provider: "proxy_did", virtual_proxy_phone: proxyPhone, last_test_status: "connected" });
+        return success(res, "Carrier telephony webhook verified", { provider: "webhook", last_test_status: "connected" });
     } catch (err) {
         await db.query("UPDATE telephony_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'failed', last_test_error = $1", [err.message]).catch(() => {});
         return error(res, `Telephony test failed: ${err.message}`, err.statusCode || 502);
     }
 });
 
-// GET /api/v1/admin/settings/sos — Emergency SOS Notification Provider Config
+// GET /api/v1/admin/settings/sos — Emergency SOS Twilio SMS Provider Config
 router.get("/admin/settings/sos", adminAuthMiddleware, async (req, res) => {
     try {
         const result = await db.query(
-            `SELECT channel, emergency_number, webhook_url, twilio_from_number,
-                    (webhook_secret IS NOT NULL AND webhook_secret <> '') AS has_webhook_secret,
+            `SELECT 'twilio_sms'::text AS channel, emergency_number, twilio_account_sid, twilio_from_number,
+                    (twilio_auth_token IS NOT NULL AND twilio_auth_token <> '') AS has_twilio_auth_token,
                     COALESCE(is_active, TRUE) AS is_active,
                     last_tested_at, last_test_status, last_test_error, updated_at
              FROM sos_settings ORDER BY updated_at DESC LIMIT 1`
         );
         return success(res, "SOS settings retrieved", result.rows[0] || {
-            channel: "auto",
+            channel: "twilio_sms",
             emergency_number: "",
-            webhook_url: "",
+            twilio_account_sid: "",
             twilio_from_number: "",
-            has_webhook_secret: false,
+            has_twilio_auth_token: false,
             is_active: true,
             last_tested_at: null,
             last_test_status: null,
@@ -805,18 +805,16 @@ router.get("/admin/settings/sos", adminAuthMiddleware, async (req, res) => {
     }
 });
 
-// PUT /api/v1/admin/settings/sos — Save encrypted SOS notification settings
+// PUT /api/v1/admin/settings/sos — Save encrypted Twilio SMS SOS notification settings
 router.put("/admin/settings/sos", adminAuthMiddleware, async (req, res) => {
     try {
         const body = req.body || {};
-        const channel = ["auto", "whatsapp", "webhook", "twilio_sms"].includes(String(body.channel || "").trim().toLowerCase())
-            ? String(body.channel).trim().toLowerCase()
-            : "auto";
+        const channel = "twilio_sms";
         const emergencyNumber = body.emergency_number !== undefined ? String(body.emergency_number || "").trim() : null;
-        const webhookUrl = body.webhook_url !== undefined ? String(body.webhook_url || "").trim() : null;
+        const twilioSid = body.twilio_account_sid !== undefined ? String(body.twilio_account_sid || "").trim() : null;
         const twilioFrom = body.twilio_from_number !== undefined ? String(body.twilio_from_number || "").trim() : null;
-        const webhookSecret = !isMaskedPlaceholder(body.webhook_secret)
-            ? encryptSecret(String(body.webhook_secret).trim())
+        const twilioToken = !isMaskedPlaceholder(body.twilio_auth_token)
+            ? encryptSecret(String(body.twilio_auth_token).trim())
             : null;
         const isActive = body.is_active !== undefined ? Boolean(body.is_active) : true;
 
@@ -827,25 +825,25 @@ router.put("/admin/settings/sos", adminAuthMiddleware, async (req, res) => {
                 `UPDATE sos_settings
                  SET channel = $2,
                      emergency_number = COALESCE($3, emergency_number),
-                     webhook_url = COALESCE($4, webhook_url),
-                     webhook_secret = COALESCE($5, webhook_secret),
+                     twilio_account_sid = COALESCE($4, twilio_account_sid),
+                     twilio_auth_token = COALESCE($5, twilio_auth_token),
                      twilio_from_number = COALESCE($6, twilio_from_number),
                      is_active = $7,
                      updated_at = CURRENT_TIMESTAMP
                  WHERE id = $1
-                 RETURNING channel, emergency_number, webhook_url, twilio_from_number,
-                           (webhook_secret IS NOT NULL AND webhook_secret <> '') AS has_webhook_secret,
+                 RETURNING channel, emergency_number, twilio_account_sid, twilio_from_number,
+                           (twilio_auth_token IS NOT NULL AND twilio_auth_token <> '') AS has_twilio_auth_token,
                            is_active, last_tested_at, last_test_status, last_test_error, updated_at`,
-                [existing.rows[0].id, channel, emergencyNumber, webhookUrl, webhookSecret, twilioFrom, isActive]
+                [existing.rows[0].id, channel, emergencyNumber, twilioSid, twilioToken, twilioFrom, isActive]
             );
         } else {
             result = await db.query(
-                `INSERT INTO sos_settings (channel, emergency_number, webhook_url, webhook_secret, twilio_from_number, is_active)
+                `INSERT INTO sos_settings (channel, emergency_number, twilio_account_sid, twilio_auth_token, twilio_from_number, is_active)
                  VALUES ($1, $2, $3, $4, $5, $6)
-                 RETURNING channel, emergency_number, webhook_url, twilio_from_number,
-                           (webhook_secret IS NOT NULL AND webhook_secret <> '') AS has_webhook_secret,
+                 RETURNING channel, emergency_number, twilio_account_sid, twilio_from_number,
+                           (twilio_auth_token IS NOT NULL AND twilio_auth_token <> '') AS has_twilio_auth_token,
                            is_active, last_tested_at, last_test_status, last_test_error, updated_at`,
-                [channel, emergencyNumber, webhookUrl, webhookSecret, twilioFrom, isActive]
+                [channel, emergencyNumber, twilioSid, twilioToken, twilioFrom, isActive]
             );
         }
         return success(res, "SOS settings saved", result.rows[0]);
@@ -854,68 +852,38 @@ router.put("/admin/settings/sos", adminAuthMiddleware, async (req, res) => {
     }
 });
 
-// POST /api/v1/admin/settings/sos/test — verify active SOS alert channel reachability
+// POST /api/v1/admin/settings/sos/test — verify Twilio SMS SOS credentials
 router.post("/admin/settings/sos/test", adminAuthMiddleware, async (req, res) => {
     try {
         const stored = (await db.query("SELECT * FROM sos_settings ORDER BY updated_at DESC LIMIT 1")).rows[0] || {};
+        const tel = (await db.query("SELECT provider_account_sid, provider_auth_token FROM telephony_settings WHERE provider = 'twilio' LIMIT 1")).rows[0] || {};
         const body = req.body || {};
-        const channel = String(body.channel || stored.channel || "auto").toLowerCase();
-        const webhookUrl = String(body.webhook_url ?? stored.webhook_url ?? process.env.SOS_ALERT_WEBHOOK_URL ?? "").trim();
 
-        if (channel === "webhook" || (channel === "auto" && webhookUrl)) {
-            if (!webhookUrl) return error(res, "SOS Webhook URL is required", 400);
-            const secret = !isMaskedPlaceholder(body.webhook_secret)
-                ? String(body.webhook_secret).trim()
-                : decryptSecret(stored.webhook_secret);
-            const rawJson = JSON.stringify({ event: "sos_connection_test", timestamp: new Date().toISOString() });
-            const headers = { "Content-Type": "application/json" };
-            if (secret) {
-                headers["X-SOS-Signature"] = createHmac("sha256", secret).update(rawJson).digest("hex");
-            }
-            const r = await fetch(webhookUrl, { method: "POST", headers, body: rawJson, signal: AbortSignal.timeout(8000) });
-            if (!r.ok) {
-                const msg = `SOS webhook returned HTTP ${r.status}`;
-                await db.query("UPDATE sos_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'failed', last_test_error = $1", [msg]).catch(() => {});
-                return error(res, msg, 502);
-            }
-            await db.query("UPDATE sos_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'connected', last_test_error = NULL").catch(() => {});
-            return success(res, "SOS webhook endpoint verified", { channel: "webhook", last_test_status: "connected" });
+        const accountSid = String(
+            body.twilio_account_sid ?? (stored.twilio_account_sid || tel.provider_account_sid || "")
+        ).trim();
+        const authToken = !isMaskedPlaceholder(body.twilio_auth_token)
+            ? String(body.twilio_auth_token).trim()
+            : decryptSecret(stored.twilio_auth_token) || decryptSecret(tel.provider_auth_token);
+
+        if (!accountSid || !authToken) {
+            return error(res, "Twilio Account SID & Auth Token must be configured in SOS Settings or Masked Calling Telephony", 400);
         }
 
-        if (channel === "twilio_sms") {
-            const tel = (await db.query("SELECT provider_account_sid, provider_auth_token FROM telephony_settings WHERE provider = 'twilio' LIMIT 1")).rows[0];
-            if (!tel?.provider_account_sid || !tel?.provider_auth_token) {
-                return error(res, "Twilio Account SID & Auth Token must be configured in Telephony Settings first", 400);
-            }
-            const twilioBase = (process.env.TWILIO_API_BASE_URL || "https://api.twilio.com").replace(/\/+$/, "");
-            const auth = `Basic ${Buffer.from(`${tel.provider_account_sid}:${decryptSecret(tel.provider_auth_token)}`).toString("base64")}`;
-            const tRes = await fetch(`${twilioBase}/2010-04-01/Accounts/${encodeURIComponent(tel.provider_account_sid)}.json`, {
-                headers: { "Authorization": auth },
-                signal: AbortSignal.timeout(8000)
-            });
-            if (!tRes.ok) {
-                const msg = `Twilio SMS account check returned HTTP ${tRes.status}`;
-                await db.query("UPDATE sos_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'failed', last_test_error = $1", [msg]).catch(() => {});
-                return error(res, msg, 502);
-            }
-            await db.query("UPDATE sos_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'connected', last_test_error = NULL").catch(() => {});
-            return success(res, "Twilio SOS SMS credentials verified", { channel: "twilio_sms", last_test_status: "connected" });
+        const twilioBase = (process.env.TWILIO_API_BASE_URL || "https://api.twilio.com").replace(/\/+$/, "");
+        const auth = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString("base64")}`;
+        const tRes = await fetch(`${twilioBase}/2010-04-01/Accounts/${encodeURIComponent(accountSid)}.json`, {
+            headers: { "Authorization": auth },
+            signal: AbortSignal.timeout(8000)
+        });
+        if (!tRes.ok) {
+            const msg = `Twilio SMS account check returned HTTP ${tRes.status}`;
+            await db.query("UPDATE sos_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'failed', last_test_error = $1", [msg]).catch(() => {});
+            return error(res, msg, 502);
         }
 
-        // Verify WhatsApp Cloud API availability from Identity Service if channel is whatsapp/auto
-        const idBase = String(process.env.IDENTITY_SERVICE_URL || "").trim().replace(/\/+$/, "");
-        if (!idBase) return error(res, "IDENTITY_SERVICE_URL is not configured", 503);
-        const zeroUser = "00000000-0000-4000-8000-000000000000";
-        const r = await fetch(`${idBase}/internal/users/${zeroUser}/sos-dispatch-context`, {
-            headers: { "Authorization": `Bearer ${signInternalServiceToken()}` },
-            signal: AbortSignal.timeout(5000)
-        }).catch(() => null);
-        // If auto/whatsapp, instruct admin to configure either WhatsApp OTP or SOS Webhook/Twilio SMS
-        if (!r || r.status >= 500) {
-            return error(res, "Configure an active WhatsApp OTP token, SOS Webhook URL, or Twilio SMS provider", 400);
-        }
         await db.query("UPDATE sos_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'connected', last_test_error = NULL").catch(() => {});
-        return success(res, "SOS alert configuration checked", { channel, last_test_status: "connected" });
+        return success(res, "Twilio SOS SMS credentials verified", { channel: "twilio_sms", last_test_status: "connected" });
     } catch (err) {
         await db.query("UPDATE sos_settings SET last_tested_at = CURRENT_TIMESTAMP, last_test_status = 'failed', last_test_error = $1", [err.message]).catch(() => {});
         return error(res, `SOS test failed: ${err.message}`, err.statusCode || 502);

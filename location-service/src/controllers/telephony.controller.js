@@ -6,6 +6,7 @@ const { decryptSecret } = require("../utils/secretCrypto");
 const { success, error } = require("../utils/response");
 
 const CALLABLE_RIDE_STATUSES = new Set(["accepted", "arrived", "ongoing"]);
+const normalizeProvider = (value) => (String(value || "").trim().toLowerCase() === "twilio" ? "twilio" : "webhook");
 
 function verifyTwilioSignature(req, authToken) {
     const provided = req.headers["x-twilio-signature"];
@@ -54,10 +55,7 @@ function escapeXml(str) {
 }
 
 async function provisionProviderSession({ settings, rideId, proxyPhone, passengerPhone, driverPhone, expiresAt }) {
-    const provider = String(settings.provider || "proxy_did").toLowerCase();
-    if (provider === "proxy_did") {
-        return { providerSessionId: null, proxyPhone };
-    }
+    const provider = normalizeProvider(settings.provider);
 
     if (provider === "twilio") {
         const accountSid = String(settings.provider_account_sid || "").trim();
@@ -119,43 +117,39 @@ async function provisionProviderSession({ settings, rideId, proxyPhone, passenge
         return { providerSessionId: sessionSid, proxyPhone };
     }
 
-    if (provider === "webhook") {
-        const webhookUrl = String(settings.provider_webhook_url || "").trim();
-        if (!webhookUrl) {
-            const err = new Error("Telephony provider webhook URL is not configured in Dashboard Settings");
-            err.statusCode = 503;
-            throw err;
-        }
-        const headers = { "Content-Type": "application/json" };
-        if (settings.provider_auth_token) {
-            headers.Authorization = `Bearer ${settings.provider_auth_token}`;
-        }
-        const whRes = await fetch(webhookUrl, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-                ride_id: rideId,
-                virtual_proxy_number: proxyPhone,
-                passenger_phone: passengerPhone,
-                driver_phone: driverPhone,
-                expires_at: expiresAt.toISOString()
-            }),
-            signal: AbortSignal.timeout(8000)
-        });
-        if (!whRes.ok) {
-            const txt = await whRes.text().catch(() => "");
-            const err = new Error(`Telephony carrier webhook failed (${whRes.status}): ${txt}`);
-            err.statusCode = 502;
-            throw err;
-        }
-        const whJson = await whRes.json().catch(() => ({}));
-        return {
-            providerSessionId: whJson?.session_id || whJson?.sid || null,
-            proxyPhone: String(whJson?.virtual_proxy_number || proxyPhone).trim()
-        };
+    const webhookUrl = String(settings.provider_webhook_url || "").trim();
+    if (!webhookUrl) {
+        const err = new Error("Telephony provider webhook URL is not configured in Dashboard Settings");
+        err.statusCode = 503;
+        throw err;
     }
-
-    return { providerSessionId: null, proxyPhone };
+    const headers = { "Content-Type": "application/json" };
+    if (settings.provider_auth_token) {
+        headers.Authorization = `Bearer ${settings.provider_auth_token}`;
+    }
+    const whRes = await fetch(webhookUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+            ride_id: rideId,
+            virtual_proxy_number: proxyPhone,
+            passenger_phone: passengerPhone,
+            driver_phone: driverPhone,
+            expires_at: expiresAt.toISOString()
+        }),
+        signal: AbortSignal.timeout(8000)
+    });
+    if (!whRes.ok) {
+        const txt = await whRes.text().catch(() => "");
+        const err = new Error(`Telephony carrier webhook failed (${whRes.status}): ${txt}`);
+        err.statusCode = 502;
+        throw err;
+    }
+    const whJson = await whRes.json().catch(() => ({}));
+    return {
+        providerSessionId: whJson?.session_id || whJson?.sid || null,
+        proxyPhone: String(whJson?.virtual_proxy_number || proxyPhone).trim()
+    };
 }
 
 const TelephonyController = {
@@ -178,7 +172,7 @@ const TelephonyController = {
             }
 
             const settingRes = await db.query(
-                `SELECT virtual_proxy_phone, COALESCE(provider, 'proxy_did') AS provider,
+                `SELECT virtual_proxy_phone, COALESCE(provider, 'webhook') AS provider,
                         provider_account_sid, provider_auth_token, provider_service_sid, provider_webhook_url,
                         COALESCE(is_active, TRUE) AS is_active
                  FROM telephony_settings ORDER BY updated_at DESC LIMIT 1`
@@ -223,7 +217,7 @@ const TelephonyController = {
 
             return success(res, "Masked call session ready. Dial virtual proxy number.", {
                 virtual_proxy_number: session.virtual_proxy_number,
-                provider: settings.provider || "proxy_did",
+                provider: normalizeProvider(settings.provider),
                 provider_session_id: session.provider_session_id || null,
                 expires_at: session.expires_at,
                 info: "Your personal mobile number will remain hidden during this call."
@@ -233,11 +227,11 @@ const TelephonyController = {
         }
     },
 
-    // POST /api/v1/telephony/voice-webhook (Inbound SIP/Twilio carrier call routing webhook)
+    // POST /api/v1/telephony/voice-webhook (Inbound Carrier SIP Webhook / Twilio call routing webhook)
     async handleVoiceWebhook(req, res) {
         try {
             const cfgRes = await db.query(
-                `SELECT COALESCE(provider, 'proxy_did') AS provider, provider_auth_token, COALESCE(is_active, TRUE) AS is_active
+                `SELECT COALESCE(provider, 'webhook') AS provider, provider_auth_token, COALESCE(is_active, TRUE) AS is_active
                  FROM telephony_settings ORDER BY updated_at DESC LIMIT 1`
             );
             const cfg = cfgRes.rows[0];
@@ -246,12 +240,13 @@ const TelephonyController = {
                     res.type("application/xml");
                     return res.status(503).send("<Response><Reject reason=\"busy\"/></Response>");
                 }
+                const provider = normalizeProvider(cfg.provider);
                 const authToken = decryptSecret(cfg.provider_auth_token);
-                if (cfg.provider === "twilio" && authToken && !verifyTwilioSignature(req, authToken)) {
+                if (provider === "twilio" && authToken && !verifyTwilioSignature(req, authToken)) {
                     res.type("application/xml");
                     return res.status(403).send("<Response><Reject reason=\"rejected\"/></Response>");
                 }
-                if (cfg.provider === "webhook" && authToken && !verifyCustomTelephonySignature(req, authToken)) {
+                if (provider === "webhook" && authToken && !verifyCustomTelephonySignature(req, authToken)) {
                     res.type("application/xml");
                     return res.status(403).send("<Response><Reject reason=\"rejected\"/></Response>");
                 }

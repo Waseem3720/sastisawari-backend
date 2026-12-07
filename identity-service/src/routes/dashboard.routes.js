@@ -138,13 +138,28 @@ router.get("/admin/incentives/hierarchy", adminAuthMiddleware, async (req, res) 
     }
 });
 
+const ALLOWED_MAP_TYPES = new Set(["Mapbox", "Google Map"]);
+
+function normalizeMapSettings(raw = {}) {
+    const value = raw && typeof raw === "object" ? { ...raw } : {};
+    value.mapType = ALLOWED_MAP_TYPES.has(value.mapType) ? value.mapType : "Mapbox";
+    return value;
+}
+
 // Generic encrypted-aware settings store: GET/PUT /admin/settings/:key
 router.get("/admin/settings/:key", adminAuthMiddleware, async (req, res) => {
     try {
         const row = await getRawSetting(req.params.key);
-        if (!row) return success(res, "Settings retrieved", {});
+        if (!row) {
+            return success(
+                res,
+                "Settings retrieved",
+                req.params.key === "sasti-sawari-map-settings" ? { mapType: "Mapbox", enabled: true } : {}
+            );
+        }
+        const sanitized = sanitizeSettingForAdmin(req.params.key, row.value);
         return success(res, "Settings retrieved", {
-            ...sanitizeSettingForAdmin(req.params.key, row.value),
+            ...(req.params.key === "sasti-sawari-map-settings" ? normalizeMapSettings(sanitized) : sanitized),
             updated_at: row.updated_at
         });
     } catch (err) {
@@ -154,8 +169,20 @@ router.get("/admin/settings/:key", adminAuthMiddleware, async (req, res) => {
 
 router.put("/admin/settings/:key", adminAuthMiddleware, async (req, res) => {
     try {
-        const saved = await saveEncryptedSetting(req.params.key, req.body || {});
-        return success(res, "Settings saved", saved);
+        const payload = req.body || {};
+        if (req.params.key === "sasti-sawari-map-settings") {
+            const requestedType = String(payload.mapType ?? "Mapbox").trim();
+            if (!ALLOWED_MAP_TYPES.has(requestedType)) {
+                return error(res, "Invalid mapType. Allowed options are 'Mapbox' or 'Google Map'.", 400);
+            }
+            payload.mapType = requestedType;
+        }
+        const saved = await saveEncryptedSetting(req.params.key, payload);
+        return success(
+            res,
+            "Settings saved",
+            req.params.key === "sasti-sawari-map-settings" ? normalizeMapSettings(saved) : saved
+        );
     } catch (err) {
         return error(res, err.message, err.statusCode || 500);
     }
@@ -197,13 +224,18 @@ router.post("/admin/settings/whatsapp-otp/test", adminAuthMiddleware, async (req
     }
 });
 
-// Map Provider Connection Test (Google Maps Geocoding / Mapbox / OSM Nominatim)
+// Map Provider Connection Test (Mapbox / Google Map)
 router.post("/admin/settings/map/test", adminAuthMiddleware, async (req, res) => {
     const key = "sasti-sawari-map-settings";
     try {
         const stored = (await loadDecryptedSetting(key)) || {};
         const body = req.body || {};
-        const mapType = String(body.mapType ?? stored.mapType ?? "Google Map").trim();
+        const rawType = String(body.mapType ?? stored.mapType ?? "Mapbox").trim();
+        const mapType = rawType || "Mapbox";
+        if (!ALLOWED_MAP_TYPES.has(mapType)) {
+            return error(res, "Unsupported mapType. Only 'Mapbox' and 'Google Map' are supported.", 400);
+        }
+
         const googleServerKey = !isMaskedPlaceholder(body.googleServerKey)
             ? String(body.googleServerKey).trim()
             : String(stored.googleServerKey || "").trim();
@@ -234,36 +266,22 @@ router.post("/admin/settings/map/test", adminAuthMiddleware, async (req, res) =>
             return success(res, "Google Maps API key verified", { provider: "Google Map", status: gData.status || "OK", ...diag });
         }
 
-        if (mapType === "Mapbox") {
-            if (!mapboxToken) {
-                return error(res, "Mapbox Access Token is required to test Mapbox connectivity", 400);
-            }
-            const base = (process.env.MAPBOX_API_BASE_URL || "https://api.mapbox.com").replace(/\/+$/, "");
-            const mRes = await fetch(
-                `${base}/geocoding/v5/mapbox.places/Lahore.json?limit=1&access_token=${encodeURIComponent(mapboxToken)}`,
-                { signal: AbortSignal.timeout(8000) }
-            );
-            const mData = await mRes.json().catch(() => ({}));
-            if (!mRes.ok) {
-                const msg = mData?.message || `Mapbox returned HTTP ${mRes.status}`;
-                const diag = await recordTestResult(key, { ok: false, message: msg });
-                return error(res, `Mapbox API test failed: ${msg}`, 502, diag);
-            }
-            const diag = await recordTestResult(key, { ok: true });
-            return success(res, "Mapbox access token verified", { provider: "Mapbox", features: (mData.features || []).length, ...diag });
+        if (!mapboxToken) {
+            return error(res, "Mapbox Access Token is required to test Mapbox connectivity", 400);
         }
-
-        const osmRes = await fetch("https://nominatim.openstreetmap.org/status.php?format=json", {
-            headers: { "User-Agent": "SastiSawari/1.0" },
-            signal: AbortSignal.timeout(8000)
-        });
-        if (!osmRes.ok) {
-            const msg = `OSM Nominatim returned HTTP ${osmRes.status}`;
+        const base = (process.env.MAPBOX_API_BASE_URL || "https://api.mapbox.com").replace(/\/+$/, "");
+        const mRes = await fetch(
+            `${base}/geocoding/v5/mapbox.places/Lahore.json?limit=1&access_token=${encodeURIComponent(mapboxToken)}`,
+            { signal: AbortSignal.timeout(8000) }
+        );
+        const mData = await mRes.json().catch(() => ({}));
+        if (!mRes.ok) {
+            const msg = mData?.message || `Mapbox returned HTTP ${mRes.status}`;
             const diag = await recordTestResult(key, { ok: false, message: msg });
-            return error(res, msg, 502, diag);
+            return error(res, `Mapbox API test failed: ${msg}`, 502, diag);
         }
         const diag = await recordTestResult(key, { ok: true });
-        return success(res, "OSM Map service reachable", { provider: "OSM Map", ...diag });
+        return success(res, "Mapbox access token verified", { provider: "Mapbox", features: (mData.features || []).length, ...diag });
     } catch (err) {
         await recordTestResult(key, { ok: false, message: err.message }).catch(() => {});
         return error(res, `Map connection test failed: ${err.message}`, err.statusCode || 502);
