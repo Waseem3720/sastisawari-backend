@@ -1,5 +1,6 @@
 const OfferModel = require("../models/offer.model");
 const RideModel = require("../models/ride.model");
+const identityDb = require("../config/identityDb");
 const paymentDb = require("../config/paymentDb");
 const { requireRideSettings } = require("../utils/rideSettings");
 const { isValidUuid, normalizeUuid } = require("../utils/validation");
@@ -53,11 +54,13 @@ const OfferController = {
                 min_bid_below_zone_percent: minBidBelowZonePercent
             });
 
+            const [enrichedOffer] = await identityDb.attachDriverSummaries([offer]);
+
             notifyOfferCreated({
                 rideId,
                 passengerUserId: passenger_user_id,
                 driverUserId,
-                offer,
+                offer: enrichedOffer,
                 isAutoAccepted,
                 ride
             });
@@ -67,7 +70,7 @@ const OfferController = {
                 isAutoAccepted
                     ? "Offer matches passenger proposed fare! Ride confirmed automatically via Auto-Accept."
                     : `Counter-offer sent to passenger. ${offerTimeoutSeconds}-second decision window started.`,
-                { offer, is_auto_accepted: isAutoAccepted },
+                { offer: enrichedOffer, is_auto_accepted: isAutoAccepted },
                 201
             );
         } catch (err) {
@@ -99,7 +102,8 @@ const OfferController = {
                 rideId,
                 isPassenger ? {} : { driverUserId: userId }
             );
-            return success(res, "Active offers retrieved", offers);
+            const enrichedOffers = await identityDb.attachDriverSummaries(offers);
+            return success(res, "Active offers retrieved", enrichedOffers);
         } catch (err) {
             return error(res, err.message, 500);
         }
@@ -121,15 +125,23 @@ const OfferController = {
                 passengerUserId
             });
 
+            const [enrichedOffer] = await identityDb.attachDriverSummaries([result.accepted_offer]);
+            const enrichedResult = {
+                ...result,
+                accepted_offer: enrichedOffer,
+                driver: enrichedOffer ? enrichedOffer.driver : null,
+                vehicle: enrichedOffer ? enrichedOffer.vehicle : null
+            };
+
             notifyOfferAccepted({
                 rideId,
                 passengerUserId,
                 driverUserId: result.ride.driver_user_id,
                 ride: result.ride,
-                acceptedOffer: result.accepted_offer
+                acceptedOffer: enrichedOffer
             });
 
-            return success(res, "Offer accepted! Captain assigned and on the way.", result);
+            return success(res, "Offer accepted! Captain assigned and on the way.", enrichedResult);
         } catch (err) {
             return error(res, err.message, err.statusCode || 400);
         }

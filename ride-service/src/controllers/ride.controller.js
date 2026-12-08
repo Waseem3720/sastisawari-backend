@@ -179,10 +179,16 @@ const RideController = {
                 verticalDetails = await VerticalModel.getFreightDetails(rideId);
             }
 
+            const driverSummary = ride.driver_user_id
+                ? await identityDb.getDriverSummary(ride.driver_user_id)
+                : null;
+
             return success(res, "Ride details retrieved", {
                 ride: sanitizeRideForViewer(ride, userId),
                 stops,
-                vertical_details: verticalDetails
+                vertical_details: verticalDetails,
+                driver: driverSummary ? driverSummary.driver : null,
+                vehicle: driverSummary ? driverSummary.vehicle : null
             });
         } catch (err) {
             return error(res, err.message, 500);
@@ -515,8 +521,9 @@ const RideController = {
                 offset: parseInt(offset, 10) || 0,
                 status
             });
+            const enrichedHistory = await identityDb.attachDriverSummaries(history);
 
-            return success(res, "Trip history retrieved", history);
+            return success(res, "Trip history retrieved", enrichedHistory);
         } catch (err) {
             return error(res, err.message, 500);
         }
