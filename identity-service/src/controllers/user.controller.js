@@ -1,5 +1,6 @@
 const UserModel = require("../models/user.model");
 const { success, error } = require("../utils/response");
+const { isValidCloudinaryUrl } = require("../utils/mediaValidation");
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -8,6 +9,15 @@ const UserController = {
     async updateProfile(req, res) {
         try {
             const { full_name, avatar_url, gender, date_of_birth } = req.body;
+
+            // avatar_url must come from the media upload endpoint (HTTPS Cloudinary delivery URL).
+            // Null/empty means "leave unchanged" (the model uses COALESCE).
+            if (avatar_url !== undefined && avatar_url !== null && String(avatar_url).trim() !== "") {
+                if (!isValidCloudinaryUrl(avatar_url)) {
+                    return error(res, "avatar_url must be an HTTPS Cloudinary URL returned by the media upload endpoint", 400);
+                }
+            }
+
             const updated = await UserModel.updateProfile(req.user.id, {
                 full_name,
                 avatar_url,

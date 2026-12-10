@@ -26,6 +26,8 @@ function setupProxies(app) {
     app.use("/api/v1/admin/auth", createProxyMiddleware(proxyOptions(config.services.identity)));
     app.use("/api/v1/users", createProxyMiddleware(proxyOptions(config.services.identity)));
     app.use("/api/v1/driver", createProxyMiddleware(proxyOptions(config.services.identity)));
+    // Media uploads (multipart/form-data) — streamed through untouched, no JSON parsing.
+    app.use("/api/v1/media", createProxyMiddleware(proxyOptions(config.services.identity)));
     app.use("/api/v1/vehicles", createProxyMiddleware(proxyOptions(config.services.identity)));
     // Online drivers map location-service ke paas hai — specific path pehle register karo.
     app.use("/api/v1/admin/drivers/online-map", createProxyMiddleware(proxyOptions(config.services.location)));
@@ -78,6 +80,7 @@ function setupProxies(app) {
     app.use("/api/v1/admin/offers", createProxyMiddleware(proxyOptions(config.services.ride)));
 
     app.use("/api/v1/admin/vehicles", createProxyMiddleware(proxyOptions(config.services.identity)));
+    app.use("/api/v1/admin/media", createProxyMiddleware(proxyOptions(config.services.identity)));
     app.use("/api/v1/admin/documents", createProxyMiddleware(proxyOptions(config.services.identity)));
     app.use("/api/v1/admin/rewards", createProxyMiddleware(proxyOptions(config.services.identity)));
     app.use("/api/v1/admin/incentives", createProxyMiddleware(proxyOptions(config.services.identity)));

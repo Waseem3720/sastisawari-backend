@@ -3,6 +3,7 @@ const DocumentModel = require("../models/document.model");
 const UserModel = require("../models/user.model");
 const { formatCNIC } = require("../validators/driver.validator");
 const { success, error } = require("../utils/response");
+const { ALLOWED_DOCUMENT_TYPES, isValidCloudinaryUrl, isValidIsoDate } = require("../utils/mediaValidation");
 
 const DriverController = {
     // POST /api/v1/driver/profile (Step 1: Profile & Step 3: CNIC)
@@ -13,6 +14,19 @@ const DriverController = {
             const formattedCNIC = cnic_number ? formatCNIC(cnic_number) : null;
             if (cnic_number && !formattedCNIC) {
                 return error(res, "Invalid Pakistani CNIC format (must be 13 digits, e.g. 12345-1234567-1)", 400);
+            }
+
+            // Avatar must come from the media upload endpoint (HTTPS Cloudinary delivery URL).
+            if (avatar_url !== undefined && avatar_url !== null && String(avatar_url).trim() !== "") {
+                if (!isValidCloudinaryUrl(avatar_url)) {
+                    return error(res, "avatar_url must be an HTTPS Cloudinary URL returned by the media upload endpoint", 400);
+                }
+            }
+
+            if (license_expiry_date !== undefined && license_expiry_date !== null && String(license_expiry_date).trim() !== "") {
+                if (!isValidIsoDate(license_expiry_date)) {
+                    return error(res, "license_expiry_date must be a valid date in YYYY-MM-DD format", 400);
+                }
             }
 
             // Update user details (name, avatar, DOB)
@@ -42,19 +56,23 @@ const DriverController = {
         try {
             const { document_type, document_url, expiry_date } = req.body;
 
-            const validDocTypes = [
-                "cnic_front", "cnic_back",
-                "license_front", "license_back",
-                "registration_front", "registration_back",
-                "police_certificate", "profile_photo"
-            ];
-
-            if (!document_type || !validDocTypes.includes(document_type)) {
-                return error(res, `Invalid document type. Allowed: ${validDocTypes.join(", ")}`, 400);
+            if (!document_type || !ALLOWED_DOCUMENT_TYPES.includes(document_type)) {
+                return error(res, `Invalid document type. Allowed: ${ALLOWED_DOCUMENT_TYPES.join(", ")}`, 400);
             }
 
             if (!document_url) {
                 return error(res, "Document URL is required", 400);
+            }
+
+            // Documents must be uploaded through /api/v1/media/upload first.
+            if (!isValidCloudinaryUrl(document_url)) {
+                return error(res, "document_url must be an HTTPS Cloudinary URL returned by the media upload endpoint", 400);
+            }
+
+            if (expiry_date !== undefined && expiry_date !== null && String(expiry_date).trim() !== "") {
+                if (!isValidIsoDate(expiry_date)) {
+                    return error(res, "expiry_date must be a valid date in YYYY-MM-DD format", 400);
+                }
             }
 
             let profile = await DriverModel.findByUserId(req.user.id);

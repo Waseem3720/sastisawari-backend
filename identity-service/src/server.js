@@ -9,16 +9,23 @@ const authRoutes = require("./routes/auth.routes");
 const userRoutes = require("./routes/user.routes");
 const driverRoutes = require("./routes/driver.routes");
 const vehicleRoutes = require("./routes/vehicle.routes");
+const mediaRoutes = require("./routes/media.routes");
 const adminRoutes = require("./routes/admin.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
 const dashboardCoreRoutes = require("./routes/dashboard.core.routes");
 const internalRoutes = require("./routes/internal.routes");
 const errorHandler = require("./middleware/error.middleware");
+const { initCloudinary } = require("./utils/cloudinary");
 
 const PORT = parseInt(process.env.PORT, 10);
 if (!Number.isInteger(PORT) || PORT <= 0) {
     throw new Error("PORT must be configured as a valid positive integer in environment variables");
 }
+
+// Validate Cloudinary credentials at startup so misconfiguration fails fast.
+// The error lists missing variable NAMES only (never values).
+// Uploads are served by this service, so a missing credential means no uploads can work.
+initCloudinary();
 
 const app = express();
 
@@ -53,6 +60,7 @@ app.use("/", internalRoutes);
 app.use(API_PREFIX, authRoutes);
 app.use(API_PREFIX, userRoutes);
 app.use(API_PREFIX, driverRoutes);
+app.use(API_PREFIX, mediaRoutes);
 app.use(API_PREFIX, vehicleRoutes);
 app.use(API_PREFIX, adminRoutes);
 app.use(API_PREFIX, dashboardRoutes);
