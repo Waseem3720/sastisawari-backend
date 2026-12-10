@@ -26,7 +26,14 @@ const DocumentModel = {
         return res.rows;
     },
 
-    async updateDocumentStatus(documentId, { status, rejection_reason = null, adminId = null }) {
+    async updateDocumentStatus(documentId, { status, rejection_reason = null, adminId = null, driverProfileId = null }) {
+        const params = [documentId, status, rejection_reason, adminId];
+        let driverFilter = "";
+        if (driverProfileId) {
+            params.push(driverProfileId);
+            driverFilter = ` AND driver_profile_id = $${params.length}`;
+        }
+
         const res = await db.query(
             `UPDATE driver_documents
              SET status = $2,
@@ -34,11 +41,11 @@ const DocumentModel = {
                  verified_by_admin_id = $4,
                  verified_at = CURRENT_TIMESTAMP,
                  updated_at = CURRENT_TIMESTAMP
-             WHERE id = $1
+             WHERE id = $1${driverFilter}
              RETURNING *`,
-            [documentId, status, rejection_reason, adminId]
+            params
         );
-        return res.rows[0];
+        return res.rows[0] || null;
     }
 };
 

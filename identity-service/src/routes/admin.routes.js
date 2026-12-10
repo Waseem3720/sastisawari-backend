@@ -10,6 +10,7 @@ router.post("/admin/auth/login", AdminController.login);
 router.get("/admin/drivers", adminAuthMiddleware, AdminController.listDrivers);
 router.get("/admin/drivers/:id", adminAuthMiddleware, AdminController.getDriverDetail);
 router.post("/admin/drivers/:id/verify", adminAuthMiddleware, AdminController.verifyDriver);
+router.post("/admin/drivers/:id/documents/:docId/verify", adminAuthMiddleware, AdminController.verifyDriverDocument);
 router.post("/admin/drivers/:id/toggle-status", adminAuthMiddleware, AdminController.toggleDriverStatus);
 
 // Customer Management

@@ -7,6 +7,8 @@ const { comparePassword, hashPassword } = require("../utils/password");
 const { generateAdminToken } = require("../utils/jwt");
 const { success, error } = require("../utils/response");
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const AdminController = {
     // POST /api/v1/admin/auth/login
     async login(req, res) {
@@ -106,7 +108,11 @@ const AdminController = {
     // GET /api/v1/admin/drivers/:id (Full 10-tab driver drill-down)
     async getDriverDetail(req, res) {
         try {
-            const driverId = req.params.id;
+            const driverId = String(req.params.id || "").trim();
+            if (!UUID_REGEX.test(driverId)) {
+                return error(res, "Valid driver ID UUID is required", 400);
+            }
+
             const driver = await DriverModel.findById(driverId);
 
             if (!driver) {
@@ -154,6 +160,41 @@ const AdminController = {
         }
     },
 
+    // POST /api/v1/admin/drivers/:id/documents/:docId/verify
+    async verifyDriverDocument(req, res) {
+        try {
+            const driverId = String(req.params.id || "").trim();
+            const docId = String(req.params.docId || "").trim();
+            if (!UUID_REGEX.test(driverId) || !UUID_REGEX.test(docId)) {
+                return error(res, "Valid driver ID and document ID UUIDs are required", 400);
+            }
+
+            const { status, rejection_reason } = req.body || {};
+            if (!["approved", "rejected", "pending"].includes(status)) {
+                return error(res, "Invalid status. Must be 'approved', 'rejected', or 'pending'.", 400);
+            }
+
+            const trimmedReason = rejection_reason ? String(rejection_reason).trim() : "";
+            if (status === "rejected" && !trimmedReason) {
+                return error(res, "Rejection reason is required when rejecting a document", 400);
+            }
+
+            const updated = await DocumentModel.updateDocumentStatus(docId, {
+                driverProfileId: driverId,
+                status,
+                rejection_reason: status === "rejected" ? trimmedReason : null,
+                adminId: req.admin ? req.admin.id : null
+            });
+            if (!updated) {
+                return error(res, "Driver document not found", 404);
+            }
+
+            return success(res, `Document status updated to ${status}`, updated);
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    },
+
     // POST /api/v1/admin/drivers/:id/toggle-status (Suspend / Activate)
     async toggleDriverStatus(req, res) {
         try {
@@ -171,7 +212,7 @@ const AdminController = {
 
             // If suspended, flip online status to false
             if (status === "suspended") {
-                await DriverModel.toggleOnline(driver.user_id, false).catch(() => {});
+                await DriverModel.toggleOnline(driver.user_id, false).catch(() => { });
             }
 
             return success(res, `Driver account marked as ${status}`);
