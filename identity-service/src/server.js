@@ -3,6 +3,8 @@ const cors = require("cors");
 require("dotenv").config();
 
 const db = require("./config/db");
+const paymentDb = require("./config/paymentDb");
+const DriverModel = require("./models/driver.model");
 const authRoutes = require("./routes/auth.routes");
 const userRoutes = require("./routes/user.routes");
 const driverRoutes = require("./routes/driver.routes");
@@ -61,13 +63,28 @@ app.use(errorHandler);
 
 const server = app.listen(PORT, () => {
     console.log(`Identity Service running on port ${PORT}`);
+    DriverModel.reconcilePendingWalletSyncs().catch((err) => {
+        console.warn("Initial pending wallet threshold reconciliation skipped:", err.message);
+    });
 });
+
+const walletSyncSweepTimer = setInterval(() => {
+    DriverModel.reconcilePendingWalletSyncs().catch(() => {});
+}, 60000);
+if (typeof walletSyncSweepTimer.unref === "function") {
+    walletSyncSweepTimer.unref();
+}
 
 function shutdown(signal) {
     console.log(`Received ${signal}, shutting down Identity Service...`);
+    clearInterval(walletSyncSweepTimer);
+    DriverModel.stopPendingWalletSyncTimers();
     server.close(async () => {
         try {
-            await db.pool.end();
+            await Promise.all([
+                db.pool.end(),
+                ...(paymentDb.pool ? [paymentDb.pool.end()] : [])
+            ]);
         } catch (err) {
             console.error("Error closing PostgreSQL pool:", err.message);
         }

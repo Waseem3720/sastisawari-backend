@@ -2,6 +2,7 @@ const AdminModel = require("../models/admin.model");
 const DriverModel = require("../models/driver.model");
 const DocumentModel = require("../models/document.model");
 const UserModel = require("../models/user.model");
+const paymentDb = require("../config/paymentDb");
 const { comparePassword, hashPassword } = require("../utils/password");
 const { generateAdminToken } = require("../utils/jwt");
 const { success, error } = require("../utils/response");
@@ -66,6 +67,11 @@ const AdminController = {
                 search: search || ""
             });
 
+            // One batch lookup: wallet balances live in the Payment DB, keyed by user id.
+            const walletBalances = await paymentDb.getWalletBalancesByUserIds(
+                drivers.map((driver) => driver.user_id)
+            );
+
             const mapped = drivers.map((driver) => ({
                 ...driver,
                 name: driver.full_name,
@@ -80,7 +86,7 @@ const AdminController = {
                 rating: Number(driver.rating_avg || 0),
                 rides: driver.total_trips_completed || 0,
                 earnings: 0,
-                walletBalance: 0,
+                walletBalance: walletBalances[String(driver.user_id)] ?? 0,
                 memberSince: driver.created_at,
                 loginType: "OTP",
                 vehicle: { plate: "", brand: "", model: "", type: "", title: "", capacity: "" },
@@ -184,7 +190,16 @@ const AdminController = {
                 search: search || ""
             });
 
-            return success(res, "Customers retrieved", customers);
+            // One batch lookup: wallet balances live in the Payment DB, keyed by user id.
+            const walletBalances = await paymentDb.getWalletBalancesByUserIds(
+                customers.map((customer) => customer.id)
+            );
+            const withBalances = customers.map((customer) => ({
+                ...customer,
+                walletBalance: walletBalances[String(customer.id)] ?? 0
+            }));
+
+            return success(res, "Customers retrieved", withBalances);
         } catch (err) {
             return error(res, err.message, 500);
         }

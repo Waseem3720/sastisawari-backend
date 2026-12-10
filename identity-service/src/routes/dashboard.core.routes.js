@@ -1,26 +1,10 @@
 const express = require("express");
 const router = express.Router();
-const { Pool } = require("pg");
 const db = require("../config/db");
+const paymentDb = require("../config/paymentDb");
 const { adminAuthMiddleware } = require("../middleware/role.middleware");
 const { success, error } = require("../utils/response");
 const { hashPassword, comparePassword, generateReferralCode } = require("../utils/password");
-
-// Wallet / loyalty payment DB mein hai — read/write ke liye auxiliary pool.
-if (!process.env.PAYMENT_DATABASE_URL) {
-    throw new Error("PAYMENT_DATABASE_URL must be configured in environment variables");
-}
-
-const paymentDb = new Pool({
-    connectionString: process.env.PAYMENT_DATABASE_URL,
-    ...(process.env.PAYMENT_DATABASE_URL.includes("sslmode=require") && { ssl: { rejectUnauthorized: false } }),
-    max: 5,
-    connectionTimeoutMillis: 2000
-});
-
-paymentDb.on("error", (err) => {
-    console.error("Unexpected error on idle paymentDb client", err);
-});
 
 function mapCustomer(row) {
     return {
@@ -54,26 +38,12 @@ async function decorateCustomer(row) {
     return customer;
 }
 
-async function attachWallet(userId) {
-    await paymentDb.query(
-        `INSERT INTO wallets (user_id, user_type) VALUES ($1, 'passenger')
-         ON CONFLICT (user_id) DO NOTHING`,
-        [userId]
-    );
-}
-
 async function creditWallet(userId, amount, description) {
-    await attachWallet(userId);
-    const wallet = await paymentDb.query("SELECT id, current_balance FROM wallets WHERE user_id = $1", [userId]);
-    const balanceBefore = Number(wallet.rows[0].current_balance);
-    const balanceAfter = balanceBefore + Number(amount);
-    await paymentDb.query("UPDATE wallets SET current_balance = $2, updated_at = CURRENT_TIMESTAMP WHERE user_id = $1", [userId, balanceAfter]);
-    await paymentDb.query(
-        `INSERT INTO wallet_transactions (wallet_id, amount, txn_type, category, balance_before, balance_after, description, authorized_by_admin_id)
-         VALUES ($1, $2, 'credit', 'admin_manual_adjustment', $3, $4, $5, $6)`,
-        [wallet.rows[0].id, amount, balanceBefore, balanceAfter, description, null]
-    );
-    return balanceAfter;
+    return paymentDb.creditUserWalletAdmin({
+        userId,
+        amount,
+        description
+    });
 }
 
 // POST /api/v1/admin/auth/change-password (logged-in admin)
@@ -164,9 +134,10 @@ router.post("/admin/customers/:id/wallet/topup", adminAuthMiddleware, async (req
         if (!Number.isFinite(amount) || amount <= 0) return error(res, "Valid amount is required", 400);
         await creditWallet(req.params.id, amount, "Admin wallet top-up");
         const user = await db.query("SELECT * FROM users WHERE id = $1", [req.params.id]);
-        return success(res, "Wallet topped up", { customer: await decorateCustomer(user.rows[0]) });
+        const customer = await decorateCustomer(user.rows[0]);
+        return success(res, "Wallet topped up", { customer });
     } catch (err) {
-        return error(res, err.message, 500);
+        return error(res, err.message, err.statusCode || 500);
     }
 });
 
@@ -290,21 +261,14 @@ router.post("/admin/drivers/:id/wallet/topup", adminAuthMiddleware, async (req, 
         if (!Number.isFinite(amount) || amount <= 0) return error(res, "Valid amount is required", 400);
         const profile = await db.query("SELECT user_id FROM driver_profiles WHERE id = $1", [req.params.id]);
         if (!profile.rows[0]) return error(res, "Driver not found", 404);
-        await paymentDb.query(
-            `INSERT INTO wallets (user_id, user_type) VALUES ($1, 'driver') ON CONFLICT (user_id) DO NOTHING`,
-            [profile.rows[0].user_id]
-        );
-        const wallet = await paymentDb.query("SELECT id, current_balance FROM wallets WHERE user_id = $1", [profile.rows[0].user_id]);
-        const before = Number(wallet.rows[0].current_balance);
-        await paymentDb.query("UPDATE wallets SET current_balance = $2, updated_at = CURRENT_TIMESTAMP WHERE user_id = $1", [profile.rows[0].user_id, before + amount]);
-        await paymentDb.query(
-            `INSERT INTO wallet_transactions (wallet_id, amount, txn_type, category, balance_before, balance_after, description)
-             VALUES ($1, $2, 'credit', 'admin_manual_adjustment', $3, $4, 'Admin driver wallet top-up')`,
-            [wallet.rows[0].id, amount, before, before + amount]
-        );
-        return success(res, "Driver wallet topped up", { balance: before + amount });
+        const balance = await paymentDb.creditUserWalletAdmin({
+            userId: profile.rows[0].user_id,
+            amount,
+            description: "Admin driver wallet top-up"
+        });
+        return success(res, "Driver wallet topped up", { balance });
     } catch (err) {
-        return error(res, err.message, 500);
+        return error(res, err.message, err.statusCode || 500);
     }
 });
 

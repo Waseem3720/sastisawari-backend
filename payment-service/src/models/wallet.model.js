@@ -1,20 +1,62 @@
 const db = require("../config/db");
+const identityDb = require("../config/identityDb");
+const SettingsModel = require("./settings.model");
+
+async function resolveNewWalletConfig(userId, thresholds) {
+    // Require authoritative verification status from Identity DB; never fall back to passenger/stale role
+    const resolvedType = await identityDb.getAuthoritativeWalletRole(userId);
+    const negativeThreshold = resolvedType === "driver"
+        ? thresholds.driver_negative_threshold
+        : thresholds.passenger_negative_threshold;
+
+    return { resolvedType, negativeThreshold };
+}
 
 const WalletModel = {
     // Get or initialize digital wallet for user
-    async getOrCreateWallet(userId, userType = "passenger") {
+    async getOrCreateWallet(userId) {
         const existing = await db.query("SELECT * FROM wallets WHERE user_id = $1", [userId]);
         if (existing.rows[0]) return existing.rows[0];
 
-        const negativeThreshold = userType === "driver" ? 1000.00 : 0.00;
+        const client = await db.pool.connect();
+        try {
+            await client.query("BEGIN");
+            // Global lock order: always acquire platform_financial_settings FOR SHARE before locking wallets
+            const thresholds = await SettingsModel.getWalletNegativeThresholds(client, { forShare: true });
 
-        const res = await db.query(
-            `INSERT INTO wallets (user_id, user_type, current_balance, negative_threshold)
-             VALUES ($1, $2, 0.00, $3)
-             RETURNING *`,
-            [userId, userType, negativeThreshold]
-        );
-        return res.rows[0];
+            const lockedExisting = await client.query(
+                "SELECT * FROM wallets WHERE user_id = $1 FOR UPDATE",
+                [userId]
+            );
+            if (lockedExisting.rows[0]) {
+                await client.query("COMMIT");
+                return lockedExisting.rows[0];
+            }
+
+            const { resolvedType, negativeThreshold } = await resolveNewWalletConfig(userId, thresholds);
+
+            const insertRes = await client.query(
+                `INSERT INTO wallets (user_id, user_type, current_balance, negative_threshold)
+                 VALUES ($1, $2, 0.00, $3)
+                 ON CONFLICT (user_id) DO NOTHING
+                 RETURNING *`,
+                [userId, resolvedType, negativeThreshold]
+            );
+
+            let wallet = insertRes.rows[0];
+            if (!wallet) {
+                const retryRes = await client.query("SELECT * FROM wallets WHERE user_id = $1", [userId]);
+                wallet = retryRes.rows[0];
+            }
+
+            await client.query("COMMIT");
+            return wallet;
+        } catch (err) {
+            await client.query("ROLLBACK").catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
     },
 
     async getWalletByUserId(userId) {
@@ -22,18 +64,59 @@ const WalletModel = {
         return res.rows[0] || null;
     },
 
+    // Lock an existing wallet row FOR UPDATE inside an active transaction, lazily creating a 0.00 wallet if missing
+    async lockOrCreateWalletInTx(userId, externalClient, { prelockedThresholds = null } = {}) {
+        if (!externalClient) {
+            throw new Error("Transaction client is required to lock wallet");
+        }
+        // Global lock order: acquire platform_financial_settings FOR SHARE once before locking any wallets
+        const thresholds = prelockedThresholds || await SettingsModel.getWalletNegativeThresholds(externalClient, { forShare: true });
+
+        const walletRes = await externalClient.query(
+            "SELECT id, user_id, user_type, current_balance, negative_threshold, is_locked FROM wallets WHERE user_id = $1 FOR UPDATE",
+            [userId]
+        );
+
+        let wallet = walletRes.rows[0];
+        if (!wallet) {
+            const { resolvedType, negativeThreshold } = await resolveNewWalletConfig(userId, thresholds);
+            const createRes = await externalClient.query(
+                `INSERT INTO wallets (user_id, user_type, current_balance, negative_threshold)
+                 VALUES ($1, $2, 0.00, $3)
+                 ON CONFLICT (user_id) DO NOTHING
+                 RETURNING id, user_id, user_type, current_balance, negative_threshold, is_locked`,
+                [userId, resolvedType, negativeThreshold]
+            );
+            wallet = createRes.rows[0];
+            if (!wallet) {
+                const retryRes = await externalClient.query(
+                    "SELECT id, user_id, user_type, current_balance, negative_threshold, is_locked FROM wallets WHERE user_id = $1 FOR UPDATE",
+                    [userId]
+                );
+                wallet = retryRes.rows[0];
+            }
+        }
+
+        return wallet;
+    },
+
     // Strict Double-Entry Ledger Modification with Row-Level Pessimistic Locking
     async modifyBalance({
         userId,
-        user_type = "passenger",
         amount,
         txn_type, // 'credit' or 'debit'
         category,
         reference_id = null,
         description,
         authorized_by_admin_id = null,
-        client: externalClient = null
+        client: externalClient = null,
+        prelockedThresholds = null,
+        prelockedWallet = null
     }) {
+        if ((prelockedThresholds || prelockedWallet) && !externalClient) {
+            throw new Error("External transaction client is required when reusing prelocked state");
+        }
+
         const ownsTransaction = !externalClient;
         const client = externalClient || await db.pool.connect();
         try {
@@ -41,22 +124,36 @@ const WalletModel = {
                 await client.query("BEGIN");
             }
 
-            // Row-level lock (prevents double-spending or race condition)
-            const walletRes = await client.query(
-                "SELECT id, current_balance, negative_threshold, is_locked FROM wallets WHERE user_id = $1 FOR UPDATE",
-                [userId]
-            );
-
-            let wallet = walletRes.rows[0];
+            let wallet = prelockedWallet || null;
             if (!wallet) {
-                const resolvedType = user_type === "driver" ? "driver" : "passenger";
-                const negativeThreshold = resolvedType === "driver" ? 1000.00 : 0.00;
-                const createRes = await client.query(
-                    `INSERT INTO wallets (user_id, user_type, current_balance, negative_threshold)
-                     VALUES ($1, $2, 0.00, $3) RETURNING *`,
-                    [userId, resolvedType, negativeThreshold]
+                // Global lock order: always acquire platform_financial_settings FOR SHARE before locking wallets
+                const thresholds = prelockedThresholds || await SettingsModel.getWalletNegativeThresholds(client, { forShare: true });
+
+                // Row-level lock (prevents double-spending or race condition)
+                const walletRes = await client.query(
+                    "SELECT id, current_balance, negative_threshold, is_locked FROM wallets WHERE user_id = $1 FOR UPDATE",
+                    [userId]
                 );
-                wallet = createRes.rows[0];
+
+                wallet = walletRes.rows[0];
+                if (!wallet) {
+                    const { resolvedType, negativeThreshold } = await resolveNewWalletConfig(userId, thresholds);
+                    const createRes = await client.query(
+                        `INSERT INTO wallets (user_id, user_type, current_balance, negative_threshold)
+                         VALUES ($1, $2, 0.00, $3)
+                         ON CONFLICT (user_id) DO NOTHING
+                         RETURNING id, current_balance, negative_threshold, is_locked`,
+                        [userId, resolvedType, negativeThreshold]
+                    );
+                    wallet = createRes.rows[0];
+                    if (!wallet) {
+                        const retryRes = await client.query(
+                            "SELECT id, current_balance, negative_threshold, is_locked FROM wallets WHERE user_id = $1 FOR UPDATE",
+                            [userId]
+                        );
+                        wallet = retryRes.rows[0];
+                    }
+                }
             }
 
             if (wallet.is_locked) {

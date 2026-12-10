@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS driver_profiles (
     reviewed_by_admin_id UUID,
     reviewed_at TIMESTAMP WITH TIME ZONE,
     is_online BOOLEAN DEFAULT FALSE,               -- Online presence state flag
+    wallet_sync_pending BOOLEAN DEFAULT FALSE,     -- Cross-DB wallet threshold retry flag
+    wallet_sync_version BIGINT DEFAULT 0,          -- Monotonic sync version for multi-replica CAS
+    wallet_sync_error TEXT,                        -- Last cross-DB wallet sync failure reason
+    wallet_synced_at TIMESTAMP WITH TIME ZONE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );

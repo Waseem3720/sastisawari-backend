@@ -19,6 +19,23 @@ if (connectionString) {
     });
 }
 
+function parseMlmNegativeThreshold(rawValue) {
+    if (rawValue === undefined) {
+        return { valid: true, value: 0 };
+    }
+    if (rawValue === null || typeof rawValue === "boolean" || typeof rawValue === "object") {
+        return { valid: false, value: null };
+    }
+    if (typeof rawValue === "string" && rawValue.trim() === "") {
+        return { valid: false, value: null };
+    }
+    const parsed = Number(rawValue);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+        return { valid: false, value: null };
+    }
+    return { valid: true, value: parsed };
+}
+
 async function getIncentiveDistributionContext(driverUserId) {
     if (!pool) return null;
 
@@ -43,6 +60,20 @@ async function getIncentiveDistributionContext(driverUserId) {
     );
     const levels = levelsRes.rows.map((r) => r.data);
     const maxLevels = Math.max(1, parseInt(incentiveSettings.maxLevels, 10) || 20);
+    const parsedMinWeekly = parseInt(incentiveSettings.minWeeklyRides, 10);
+    const minWeeklyRides = Number.isInteger(parsedMinWeekly) && parsedMinWeekly > 0 ? parsedMinWeekly : 0;
+    const parsedMinDistance = Number(incentiveSettings.minRideDistance);
+    const minRideDistance = Number.isFinite(parsedMinDistance) && parsedMinDistance > 0 ? parsedMinDistance : 0;
+
+    const rawDailyFee = incentiveSettings.dailyFee;
+    const parsedDailyFee = rawDailyFee === "" || rawDailyFee == null ? NaN : Number(rawDailyFee);
+    const dailyFee = Number.isFinite(parsedDailyFee) && parsedDailyFee > 0 ? parsedDailyFee : 0;
+
+    const rawDuration = incentiveSettings.duration;
+    const parsedDuration = rawDuration === "" || rawDuration == null ? NaN : Number(rawDuration);
+    const referenceDurationHours = Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : 0;
+
+    const thresholdCheck = parseMlmNegativeThreshold(incentiveSettings.negativeThreshold);
 
     const buyerRes = await pool.query(
         "SELECT id, referred_by_user_id FROM users WHERE id = $1 LIMIT 1",
@@ -72,13 +103,143 @@ async function getIncentiveDistributionContext(driverUserId) {
     return {
         enabled: true,
         maxLevels,
+        minWeeklyRides,
+        minRideDistance,
+        dailyFee,
+        referenceDurationHours,
+        negativeThreshold: thresholdCheck.value,
+        negativeThresholdValid: thresholdCheck.valid,
         levels,
         uplines: uplinesRes.rows,
         referrer
     };
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function createIdentityError(message, statusCode = 503) {
+    const err = new Error(message);
+    err.statusCode = statusCode;
+    return err;
+}
+
+/**
+ * Authoritatively resolves whether a user is currently an approved driver
+ * (users.is_driver_verified === TRUE) so wallet thresholds never guess from stale
+ * wallets.user_type or unverified JWT primary_role.
+ */
+async function getAuthoritativeWalletRole(userId) {
+    const normalizedId = String(userId || "").trim().toLowerCase();
+    if (!UUID_REGEX.test(normalizedId)) {
+        throw createIdentityError("Valid user UUID is required to resolve wallet role", 400);
+    }
+    if (!pool) {
+        throw createIdentityError(
+            "IDENTITY_DATABASE_URL is not configured; cannot verify driver verification status for wallet threshold",
+            503
+        );
+    }
+
+    let res;
+    try {
+        res = await pool.query(
+            `SELECT id, is_driver_verified
+             FROM users
+             WHERE id = $1
+             LIMIT 1`,
+            [normalizedId]
+        );
+    } catch (err) {
+        throw createIdentityError(
+            `Unable to verify user verification status from Identity DB: ${err.message}`,
+            503
+        );
+    }
+
+    const row = res.rows[0];
+    if (!row) {
+        throw createIdentityError("User account not found in Identity DB; cannot initialize wallet", 404);
+    }
+
+    return row.is_driver_verified === true ? "driver" : "passenger";
+}
+
+/**
+ * Fetches all verified driver user IDs authoritatively from Identity DB.
+ * Throws HTTP 503 if Identity DB is unavailable so callers never silently reconcile
+ * using stale wallets.user_type.
+ */
+async function getVerifiedDriverUserIds() {
+    if (!pool) {
+        throw createIdentityError(
+            "IDENTITY_DATABASE_URL is not configured; cannot retrieve authoritative driver verification statuses",
+            503
+        );
+    }
+
+    try {
+        const res = await pool.query(
+            "SELECT id FROM users WHERE is_driver_verified = TRUE"
+        );
+        return res.rows
+            .map((r) => String(r.id || "").trim().toLowerCase())
+            .filter((id) => UUID_REGEX.test(id));
+    } catch (err) {
+        throw createIdentityError(
+            `Unable to fetch verified drivers from Identity DB: ${err.message}`,
+            503
+        );
+    }
+}
+
+/**
+ * Batch-fetches basic user identity fields (full_name, phone_number, email)
+ * for admin subscription history enrichment. Never fails the caller on DB errors.
+ */
+async function findDriverUsersByIds(userIds) {
+    const usersById = {};
+    if (!pool || !Array.isArray(userIds) || userIds.length === 0) {
+        return usersById;
+    }
+
+    const uniqueIds = [];
+    const seen = new Set();
+    for (const id of userIds) {
+        const normalized = typeof id === "string" ? id.trim().toLowerCase() : "";
+        if (UUID_REGEX.test(normalized) && !seen.has(normalized)) {
+            seen.add(normalized);
+            uniqueIds.push(normalized);
+        }
+    }
+
+    if (uniqueIds.length === 0) {
+        return usersById;
+    }
+
+    try {
+        const res = await pool.query(
+            `SELECT id, full_name, phone_number, email
+             FROM users
+             WHERE id = ANY($1::uuid[])`,
+            [uniqueIds]
+        );
+        for (const row of res.rows) {
+            if (row.id) {
+                usersById[String(row.id).trim().toLowerCase()] = row;
+            }
+        }
+        return usersById;
+    } catch (err) {
+        console.warn("Failed to fetch driver user details from Identity DB:", err.message);
+        return usersById;
+    }
+}
+
 module.exports = {
     pool,
-    getIncentiveDistributionContext
+    parseMlmNegativeThreshold,
+    getIncentiveDistributionContext,
+    getAuthoritativeWalletRole,
+    getVerifiedDriverUserIds,
+    findDriverUsersByIds
 };

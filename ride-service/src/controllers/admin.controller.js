@@ -3,6 +3,10 @@ const RideModel = require("../models/ride.model");
 const VerticalModel = require("../models/vertical.model");
 const ZoneModel = require("../models/zone.model");
 const SupportModel = require("../models/support.model");
+const SettlementModel = require("../models/settlement.model");
+const SettlementService = require("../services/settlement.service");
+const identityDbHelper = require("../config/identityDb");
+const { normalizeUuid } = require("../utils/validation");
 const db = require("../config/db");
 const { success, error } = require("../utils/response");
 
@@ -84,8 +88,20 @@ const AdminRideController = {
                 passenger = null;
             }
 
+            let settlement = null;
+            try {
+                settlement = await SettlementModel.getByRideId(ride.id);
+            } catch {
+                settlement = null;
+            }
+            const derivedPaymentStatus = settlement
+                ? (settlement.status === "succeeded" ? "paid" : settlement.status)
+                : ride.payment_status;
+
             return success(res, "Order details retrieved", {
                 ...ride,
+                ...(derivedPaymentStatus ? { payment_status: derivedPaymentStatus } : {}),
+                settlement,
                 vertical,
                 passenger,
                 stops: stopsResult.rows,
@@ -159,6 +175,68 @@ const AdminRideController = {
             return success(res, `Ticket status updated to ${status}`, updated ? { ...updated, status: titleStatus(updated.status) } : updated);
         } catch (err) {
             return error(res, err.message, 500);
+        }
+    },
+
+    // GET /api/v1/admin/settlements
+    async listSettlements(req, res) {
+        try {
+            const { status, limit, offset } = req.query || {};
+            const { rows, summary } = await SettlementModel.listAdmin({
+                status: status || null,
+                limit: parseInt(limit, 10) || 100,
+                offset: parseInt(offset, 10) || 0
+            });
+
+            const userIds = [];
+            for (const row of rows) {
+                if (row.driver_user_id) userIds.push(row.driver_user_id);
+                if (row.passenger_user_id) userIds.push(row.passenger_user_id);
+            }
+            const usersById = await identityDbHelper.findUsersContactsByIds(userIds);
+
+            const settlements = rows.map((row) => {
+                const dKey = row.driver_user_id ? normalizeUuid(row.driver_user_id) : "";
+                const pKey = row.passenger_user_id ? normalizeUuid(row.passenger_user_id) : "";
+                const driver = dKey ? usersById[dKey] : null;
+                const passenger = pKey ? usersById[pKey] : null;
+                return {
+                    ...row,
+                    agreed_fare: Number(row.agreed_fare || 0),
+                    commission_charged: Number(row.commission_charged || 0),
+                    driver_name: driver?.full_name || null,
+                    driver_phone: driver?.phone_number || null,
+                    passenger_name: passenger?.full_name || null,
+                    passenger_phone: passenger?.phone_number || null
+                };
+            });
+
+            return success(res, "Ride settlements retrieved", {
+                settlements,
+                summary
+            });
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    },
+
+    // POST /api/v1/admin/settlements/:rideId/retry
+    async retrySettlement(req, res) {
+        try {
+            const result = await SettlementService.retrySettlementByAdmin(req.params.rideId);
+            if (result.alreadySettled) {
+                return success(res, "Settlement already completed for this ride", result.settlement);
+            }
+            if (result.failed) {
+                return res.status(422).json({
+                    success: false,
+                    message: result.error?.message || "Settlement retry failed",
+                    data: result.settlement
+                });
+            }
+            return success(res, "Ride settlement retried and succeeded", result.settlement);
+        } catch (err) {
+            return error(res, err.message, err.statusCode || 500);
         }
     }
 };

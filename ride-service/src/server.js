@@ -12,6 +12,8 @@ const adminRoutes = require("./routes/admin.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
 const internalRoutes = require("./routes/internal.routes");
 const errorHandler = require("./middleware/error.middleware");
+const SettlementModel = require("./models/settlement.model");
+const settlementWorker = require("./workers/settlementWorker");
 
 const PORT = parseInt(process.env.PORT, 10);
 if (!Number.isInteger(PORT) || PORT <= 0) {
@@ -59,6 +61,11 @@ app.use(errorHandler);
 
 const server = app.listen(PORT, () => {
     console.log(`Ride Service running on port ${PORT}`);
+    SettlementModel.ensureTable()
+        .then(() => settlementWorker.start())
+        .catch((err) => {
+            console.error("Failed to initialize ride_settlements table or worker:", err.message);
+        });
 });
 
 let shuttingDown = false;
@@ -66,6 +73,7 @@ function shutdown(signal) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down Ride Service...`);
+    settlementWorker.stop();
     server.close(async () => {
         const pools = [db.pool.end(), identityDb.pool.end()];
         if (paymentDb.pool) pools.push(paymentDb.pool.end());

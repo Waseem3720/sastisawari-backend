@@ -1,0 +1,194 @@
+warning: in the working copy of '.env.example', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.gitattributes', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of '.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/.dockerignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/Dockerfile', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/src/app.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/src/config/config.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/src/middleware/error.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/src/middleware/jwt.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/src/middleware/rate-limit.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/src/routes/proxy.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'api-gateway/src/server.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'docker-compose.yml', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/.dockerignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/Dockerfile', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/database/schema.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/scripts/setup-db.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/seed/seed.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/config/db.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/controllers/admin.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/controllers/auth.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/controllers/driver.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/controllers/user.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/controllers/vehicle.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/middleware/auth.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/middleware/error.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/middleware/role.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/models/admin.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/models/document.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/models/driver.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/models/user.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/models/vehicle.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/admin.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/auth.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/dashboard.core.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/dashboard.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/driver.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/internal.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/user.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/routes/vehicle.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/server.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/utils/googleOAuth.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/utils/jwt.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/utils/password.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/utils/providerSettings.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/utils/response.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/utils/secretCrypto.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/validators/auth.validator.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'identity-service/src/validators/driver.validator.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/.dockerignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/Dockerfile', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/database/schema.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/config/db.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/controllers/admin.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/controllers/chat.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/controllers/cms.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/controllers/location.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/controllers/sos.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/controllers/telephony.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/middleware/auth.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/middleware/error.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/models/chat.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/models/cms.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/models/location.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/models/notification.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/models/sos.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/models/telephony.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/admin.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/chat.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/cms.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/dashboard.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/internal.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/location.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/sos.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/routes/telephony.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/server.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/sockets/socket.handler.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/utils/fcm.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/utils/jwt.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/utils/response.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/utils/rideContext.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'location-service/src/utils/secretCrypto.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/.dockerignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/Dockerfile', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/database/schema.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/config/db.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/config/identityDb.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/controllers/admin.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/controllers/loyalty.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/controllers/payout.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/controllers/subscription.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/controllers/wallet.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/middleware/auth.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/middleware/error.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/models/gateway.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/models/loyalty.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/models/mlm.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/models/payout.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/models/settings.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/models/subscription.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/models/wallet.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/routes/admin.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/routes/dashboard.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/routes/loyalty.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/routes/payout.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/routes/subscription.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/routes/wallet.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/server.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/utils/jwt.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/utils/pkGateways.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/utils/response.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'payment-service/src/utils/secretCrypto.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/.dockerignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/.gitignore', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/Dockerfile', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/database/schema.sql', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/package-lock.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/package.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/config/db.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/config/identityDb.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/config/paymentDb.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/controllers/admin.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/controllers/offer.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/controllers/rating.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/controllers/ride.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/controllers/support.controller.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/middleware/auth.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/middleware/error.middleware.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/models/offer.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/models/rating.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/models/ride.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/models/stop.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/models/support.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/models/vertical.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/models/zone.model.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/routes/admin.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/routes/dashboard.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/routes/internal.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/routes/offer.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/routes/ride.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/routes/support.routes.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/server.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/utils/jwt.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/utils/notificationBridge.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/utils/orderId.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/utils/response.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/utils/rideSettings.js', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'ride-service/src/utils/validation.js', LF will be replaced by CRLF the next time Git touches it
+ api-gateway/src/routes/proxy.routes.js             |   1 [32m+[m
+ docker-compose.yml                                 |   1 [32m+[m
+ identity-service/database/schema.sql               |   4 [32m+[m
+ .../src/controllers/admin.controller.js            |  19 [32m+[m[31m-[m
+ .../src/controllers/auth.controller.js             |  33 [32m+[m[31m-[m
+ identity-service/src/models/driver.model.js        | 311 [32m++++++++++[m[31m-[m
+ identity-service/src/models/user.model.js          |   2 [32m+[m[31m-[m
+ .../src/routes/dashboard.core.routes.js            |  68 [32m+[m[31m--[m
+ identity-service/src/routes/dashboard.routes.js    | 117 [32m+++[m[31m-[m
+ identity-service/src/server.js                     |  19 [32m+[m[31m-[m
+ payment-service/database/schema.sql                |  21 [32m+[m
+ payment-service/src/config/identityDb.js           | 163 [32m+++++[m[31m-[m
+ .../src/controllers/admin.controller.js            | 221 [32m+++++++[m[31m-[m
+ .../src/controllers/subscription.controller.js     | 600 [32m+++++++++++++++++++[m[31m--[m
+ .../src/controllers/wallet.controller.js           |  20 [32m+[m[31m-[m
+ payment-service/src/models/settings.model.js       | 337 [32m+++++++++[m[31m---[m
+ payment-service/src/models/subscription.model.js   | 183 [32m++++++[m[31m-[m
+ payment-service/src/models/wallet.model.js         | 147 [32m++++[m[31m-[m
+ payment-service/src/routes/admin.routes.js         |   1 [32m+[m
+ payment-service/src/routes/dashboard.routes.js     |  53 [32m+[m[31m-[m
+ payment-service/src/server.js                      |   8 [32m+[m[31m-[m
+ ride-service/database/schema.sql                   |  31 [32m++[m
+ ride-service/src/config/identityDb.js              |  41 [32m+[m[31m-[m
+ ride-service/src/config/paymentDb.js               | 479 [32m+++++++++++[m[31m-----[m
+ ride-service/src/controllers/admin.controller.js   |  78 [32m+++[m
+ ride-service/src/controllers/offer.controller.js   |   5 [32m+[m[31m-[m
+ ride-service/src/controllers/ride.controller.js    |  50 [32m+[m[31m-[m
+ ride-service/src/models/offer.model.js             |  19 [32m+[m
+ ride-service/src/models/ride.model.js              |  84 [32m++[m[31m-[m
+ ride-service/src/routes/admin.routes.js            |   4 [32m+[m
+ ride-service/src/server.js                         |   8 [32m+[m
+ ride-service/src/utils/validation.js               |   2 [32m+[m[31m-[m
+ 32 files changed, 2653 insertions(+), 477 deletions(-)

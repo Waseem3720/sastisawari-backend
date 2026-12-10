@@ -104,6 +104,9 @@ CREATE TABLE IF NOT EXISTS wallet_transactions (
 CREATE INDEX IF NOT EXISTS idx_wallet_txns_wallet ON wallet_transactions(wallet_id);
 CREATE INDEX IF NOT EXISTS idx_wallet_txns_category ON wallet_transactions(category);
 CREATE INDEX IF NOT EXISTS idx_wallet_txns_created_at ON wallet_transactions(created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_txns_unique_commission_ride
+    ON wallet_transactions(reference_id, category)
+    WHERE reference_id IS NOT NULL AND category = 'commission_deduction';
 
 -- =====================================================================
 -- 3. Payment Gateway Configuration & Audit
@@ -178,6 +181,17 @@ CREATE TABLE IF NOT EXISTS driver_subscriptions (
 
 CREATE INDEX IF NOT EXISTS idx_driver_subs_driver ON driver_subscriptions(driver_user_id);
 CREATE INDEX IF NOT EXISTS idx_driver_subs_status ON driver_subscriptions(status);
+CREATE INDEX IF NOT EXISTS idx_driver_subs_active_lookup ON driver_subscriptions(driver_user_id, status, expires_at DESC);
+
+CREATE TABLE IF NOT EXISTS ride_subscription_usages (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    ride_id UUID UNIQUE NOT NULL,
+    subscription_id UUID NOT NULL REFERENCES driver_subscriptions(id) ON DELETE RESTRICT,
+    driver_user_id UUID NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ride_sub_usages_sub ON ride_subscription_usages(subscription_id);
 
 -- =====================================================================
 -- 7. Driver Payout / Withdrawal Requests Queue
@@ -219,6 +233,7 @@ CREATE TABLE IF NOT EXISTS mlm_fee_distributions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_mlm_dist_beneficiary ON mlm_fee_distributions(beneficiary_user_id);
+CREATE INDEX IF NOT EXISTS idx_mlm_dist_subscription ON mlm_fee_distributions(subscription_id);
 
 -- =====================================================================
 -- 9. Customer Loyalty Program Tables
@@ -241,6 +256,10 @@ CREATE TABLE IF NOT EXISTS loyalty_transactions (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_txns_unique_ride_earn
+    ON loyalty_transactions(customer_user_id, category, reference_id)
+    WHERE reference_id IS NOT NULL AND category = 'ride_earn';
+
 -- =====================================================================
 -- 10. Commercial Rules, Thresholds & Taxation
 -- =====================================================================
@@ -253,6 +272,8 @@ CREATE TABLE IF NOT EXISTS platform_financial_settings (
     cancellation_charge_status BOOLEAN DEFAULT TRUE,
     min_deposit_amount NUMERIC(10, 2) DEFAULT 100.00,
     min_withdrawal_amount NUMERIC(10, 2) DEFAULT 500.00,
+    driver_negative_threshold NUMERIC(10, 2) NOT NULL DEFAULT 1000.00,
+    passenger_negative_threshold NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
     loyalty_points_per_ride INT DEFAULT 10,
     loyalty_conversion_rate INT DEFAULT 10,       -- 10 points = 1 PKR
     min_redeemable_points INT DEFAULT 100,

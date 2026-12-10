@@ -16,4 +16,8 @@ router.get("/admin/zones", adminAuthMiddleware, AdminRideController.getZones);
 router.get("/admin/support/tickets", adminAuthMiddleware, AdminRideController.listAllTickets);
 router.put("/admin/support/tickets/:id/status", adminAuthMiddleware, AdminRideController.updateTicketStatus);
 
+// Ride Completion Financial Settlements & Manual Recovery
+router.get("/admin/settlements", adminAuthMiddleware, AdminRideController.listSettlements);
+router.post("/admin/settlements/:rideId/retry", adminAuthMiddleware, AdminRideController.retrySettlement);
+
 module.exports = router;

@@ -3,6 +3,8 @@ const cors = require("cors");
 require("dotenv").config();
 
 const db = require("./config/db");
+const identityDb = require("./config/identityDb");
+const rideDb = require("./config/rideDb");
 const walletRoutes = require("./routes/wallet.routes");
 const subscriptionRoutes = require("./routes/subscription.routes");
 const payoutRoutes = require("./routes/payout.routes");
@@ -64,7 +66,11 @@ function shutdown(signal) {
     console.log(`Received ${signal}, shutting down Payment Service...`);
     server.close(async () => {
         try {
-            await db.pool.end();
+            await Promise.all([
+                db.pool.end(),
+                ...(identityDb.pool ? [identityDb.pool.end()] : []),
+                ...(rideDb.pool ? [rideDb.pool.end()] : [])
+            ]);
         } catch (err) {
             console.error("Error closing PostgreSQL pool:", err.message);
         }

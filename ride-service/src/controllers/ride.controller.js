@@ -3,6 +3,7 @@ const StopModel = require("../models/stop.model");
 const VerticalModel = require("../models/vertical.model");
 const identityDb = require("../config/identityDb");
 const paymentDb = require("../config/paymentDb");
+const SettlementService = require("../services/settlement.service");
 const { requireRideSettings } = require("../utils/rideSettings");
 const { notifyRideLifecycle, fetchDriverLocation } = require("../utils/notificationBridge");
 const { isValidUuid, normalizeUuid } = require("../utils/validation");
@@ -286,7 +287,6 @@ const RideController = {
                         const penalty = await paymentDb.applyCancellationPenalty({
                             userId,
                             rideId,
-                            userType: cancelled_by,
                             amount: cancellationFee
                         });
                         cancellationFeeCharged = Boolean(penalty.charged);
@@ -325,9 +325,10 @@ const RideController = {
             const { searchTimerSeconds, driverSearchRadiusKm } = await requireRideSettings();
             const driverId = normalizeUuid(req.user.id);
 
-            const subCheck = await paymentDb.checkDriverSubscriptionEligibility(driverId);
+            const inFlightCount = await RideModel.countInFlightDriverRides(driverId);
+            const subCheck = await paymentDb.checkDriverSubscriptionEligibility(driverId, { inFlightCount });
             if (subCheck.required && !subCheck.eligible) {
-                return error(res, "Active driver subscription plan is required to access ride requests", 403);
+                return error(res, "Active driver subscription plan or remaining booking quota is required to access ride requests", 403);
             }
 
             const { vehicle_type_code, service_type, latitude, longitude } = req.query;
@@ -461,30 +462,18 @@ const RideController = {
 
             let loyaltyPointsAwarded = 0;
             let commissionCharged = 0;
-            if (paymentDb.pool) {
-                try {
-                    const settlement = await paymentDb.settleCompletedRideFinancials({
-                        driverUserId,
-                        rideId,
-                        agreedFare: completed.agreed_fare || completed.passenger_proposed_fare
-                    });
-                    commissionCharged = settlement.commissionCharged;
-                } catch (finErr) {
-                    console.warn(`Ride financial settlement skipped for ride ${rideId}:`, finErr.message);
-                }
-                if (completed.passenger_user_id) {
-                    try {
-                        const loyaltyResult = await paymentDb.awardRideLoyaltyPoints({
-                            customerUserId: completed.passenger_user_id,
-                            rideId
-                        });
-                        if (loyaltyResult.awarded) {
-                            loyaltyPointsAwarded = loyaltyResult.points;
-                        }
-                    } catch (loyaltyErr) {
-                        console.warn(`Loyalty points award skipped for ride ${rideId}:`, loyaltyErr.message);
-                    }
-                }
+            let settlementStatus = "pending";
+            let settlementError = null;
+            try {
+                const settlementResult = await SettlementService.processRideCompletionSettlement(completed);
+                commissionCharged = Number(settlementResult.commissionCharged || 0);
+                loyaltyPointsAwarded = Number(settlementResult.loyaltyPointsAwarded || 0);
+                settlementStatus = settlementResult.settlement?.status || (settlementResult.failed ? "retry_scheduled" : "succeeded");
+                settlementError = settlementResult.settlement?.failure_reason || null;
+            } catch (settleWrapErr) {
+                settlementStatus = "failed";
+                settlementError = settleWrapErr.message;
+                console.warn(`Ride settlement tracking failed for ride ${rideId}:`, settleWrapErr.message);
             }
 
             const safeRide = sanitizeRideForViewer(completed, driverUserId);
@@ -496,14 +485,17 @@ const RideController = {
                 payload: {
                     ride: safeRide,
                     loyalty_points_awarded: loyaltyPointsAwarded,
-                    commission_charged: commissionCharged
+                    commission_charged: commissionCharged,
+                    settlement_status: settlementStatus
                 }
             });
 
             return success(res, "Trip completed successfully. Ready to collect payment and rate passenger.", {
                 ...safeRide,
                 loyalty_points_awarded: loyaltyPointsAwarded,
-                commission_charged: commissionCharged
+                commission_charged: commissionCharged,
+                settlement_status: settlementStatus,
+                ...(settlementError ? { settlement_error: settlementError } : {})
             });
         } catch (err) {
             return error(res, err.message, 500);

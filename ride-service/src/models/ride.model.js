@@ -1,4 +1,6 @@
 const db = require("../config/db");
+const paymentDb = require("../config/paymentDb");
+const { normalizeUuid } = require("../utils/validation");
 
 const RideModel = {
     async createRide({
@@ -46,6 +48,17 @@ const RideModel = {
     async findById(id) {
         const res = await db.query("SELECT * FROM rides WHERE id = $1", [id]);
         return res.rows[0] || null;
+    },
+
+    async countInFlightDriverRides(driverUserId, client = db) {
+        const res = await client.query(
+            `SELECT COUNT(*)::int AS active_count
+             FROM rides
+             WHERE driver_user_id = $1
+               AND status IN ('accepted', 'arrived', 'ongoing')`,
+            [driverUserId]
+        );
+        return Number(res.rows[0]?.active_count || 0);
     },
 
     async findByOrderId(orderId) {
@@ -111,18 +124,65 @@ const RideModel = {
     },
 
     async completeRide(rideId, driverUserId, { actual_distance_km, actual_duration_mins }) {
-        const res = await db.query(
-            `UPDATE rides 
-             SET status = 'completed',
-                 actual_distance_km = COALESCE($3, actual_distance_km, estimated_distance_km),
-                 actual_duration_mins = COALESCE($4, actual_duration_mins, estimated_duration_mins),
-                 completed_at = CURRENT_TIMESTAMP,
-                 updated_at = CURRENT_TIMESTAMP 
-             WHERE id = $1 AND driver_user_id = $2 AND status = 'ongoing'
-             RETURNING *`,
-            [rideId, driverUserId, actual_distance_km, actual_duration_mins]
-        );
-        return res.rows[0] || null;
+        const normalizedRideId = normalizeUuid(rideId);
+        const normalizedDriverId = normalizeUuid(driverUserId);
+        const client = await db.pool.connect();
+        try {
+            await client.query("BEGIN");
+
+            // Lock parent ride first (matching OfferModel lock order) to prevent deadlocks
+            const lockRes = await client.query(
+                "SELECT id, status, driver_user_id FROM rides WHERE id = $1 AND driver_user_id = $2 FOR UPDATE",
+                [normalizedRideId, normalizedDriverId]
+            );
+            const current = lockRes.rows[0];
+            if (!current || current.status !== "ongoing") {
+                await client.query("ROLLBACK");
+                return null;
+            }
+
+            // Coordinate with OfferModel.createOffer / OfferModel.acceptOffer so concurrent acceptances wait until subscription quota is updated
+            await client.query(
+                "SELECT pg_advisory_xact_lock(hashtext('driver_booking:' || $1::text))",
+                [normalizedDriverId]
+            );
+
+            const res = await client.query(
+                `UPDATE rides
+                 SET status = 'completed',
+                     actual_distance_km = COALESCE($3, actual_distance_km, estimated_distance_km),
+                     actual_duration_mins = COALESCE($4, actual_duration_mins, estimated_duration_mins),
+                     completed_at = CURRENT_TIMESTAMP,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1 AND driver_user_id = $2 AND status = 'ongoing'
+                 RETURNING *`,
+                [normalizedRideId, normalizedDriverId, actual_distance_km, actual_duration_mins]
+            );
+            const completed = res.rows[0] || null;
+            if (!completed) {
+                await client.query("ROLLBACK");
+                return null;
+            }
+
+            // Consume 1 subscription booking immediately (in its own Payment DB txn) before releasing driver_booking lock
+            try {
+                await paymentDb.consumeRideSubscriptionBooking({
+                    driverUserId: normalizedDriverId,
+                    rideId: normalizedRideId
+                });
+            } catch (consumeErr) {
+                // Allow trip completion in Ride DB; Issue 3 SettlementService records retry/failure and eligibility fails closed with 503 while Payment DB is down
+                console.warn(`Immediate subscription booking consumption deferred for ride ${normalizedRideId}:`, consumeErr.message);
+            }
+
+            await client.query("COMMIT");
+            return completed;
+        } catch (err) {
+            await client.query("ROLLBACK").catch(() => { });
+            throw err;
+        } finally {
+            client.release();
+        }
     },
 
     async cancelRideWithCleanup(rideId, { reason, cancelled_by }) {

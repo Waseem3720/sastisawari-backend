@@ -2,6 +2,8 @@ const express = require("express");
 const router = express.Router();
 const db = require("../config/db");
 const PayoutController = require("../controllers/payout.controller");
+const AdminPaymentController = require("../controllers/admin.controller");
+const SubscriptionModel = require("../models/subscription.model");
 const GatewayModel = require("../models/gateway.model");
 const { inquireTopupTransaction } = require("../utils/pkGateways");
 const { encryptSecret, isMaskedPlaceholder } = require("../utils/secretCrypto");
@@ -16,6 +18,20 @@ const { success, error } = require("../utils/response");
         await db.query("ALTER TABLE payment_gateway_configs ADD COLUMN IF NOT EXISTS last_tested_at TIMESTAMPTZ");
         await db.query("ALTER TABLE payment_gateway_configs ADD COLUMN IF NOT EXISTS last_test_status VARCHAR(30)");
         await db.query("ALTER TABLE payment_gateway_configs ADD COLUMN IF NOT EXISTS last_test_error TEXT");
+        await db.query(`CREATE TABLE IF NOT EXISTS ride_subscription_usages (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            ride_id UUID UNIQUE NOT NULL,
+            subscription_id UUID NOT NULL REFERENCES driver_subscriptions(id) ON DELETE RESTRICT,
+            driver_user_id UUID NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        )`);
+        await db.query("CREATE INDEX IF NOT EXISTS idx_ride_sub_usages_sub ON ride_subscription_usages(subscription_id)");
+        await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_txns_unique_commission_ride
+            ON wallet_transactions(reference_id, category)
+            WHERE reference_id IS NOT NULL AND category = 'commission_deduction'`);
+        await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_txns_unique_ride_earn
+            ON loyalty_transactions(customer_user_id, category, reference_id)
+            WHERE reference_id IS NOT NULL AND category = 'ride_earn'`);
     } catch {
         // Ignore startup migration if schema not initialized yet
     }
@@ -24,6 +40,8 @@ const { success, error } = require("../utils/response");
 // PUT alias — dashboard frontend payout status PUT bhejta hai.
 router.put("/admin/payout-requests/:id/status", adminAuthMiddleware, PayoutController.adminProcessPayout);
 router.post("/admin/payout-requests/:id/reconcile", adminAuthMiddleware, PayoutController.adminReconcilePayout);
+
+const PLAN_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 // Subscription plans CRUD (GET/PUT/DELETE; POST pehle se admin.routes mein hai)
 router.get("/admin/subscriptions/plans", adminAuthMiddleware, async (req, res) => {
@@ -37,31 +55,46 @@ router.get("/admin/subscriptions/plans", adminAuthMiddleware, async (req, res) =
 
 router.put("/admin/subscriptions/plans/:id", adminAuthMiddleware, async (req, res) => {
     try {
+        if (!PLAN_UUID_REGEX.test(String(req.params.id || "").trim())) {
+            return error(res, "Valid plan ID UUID is required", 400);
+        }
         const payload = req.body || {};
         const allowed = ["name", "description", "price_pkr", "duration_days", "duration_hours", "max_bookings", "plan_type", "is_active"];
         const keys = Object.keys(payload).filter((key) => allowed.includes(key));
         if (!keys.length) return error(res, "No valid fields provided", 400);
 
-        const sets = keys.map((key, index) => `${key} = $${index + 1}`).join(", ");
-        const values = keys.map((key) => payload[key]);
-        values.push(req.params.id);
-        const result = await db.query(
-            `UPDATE subscription_plans SET ${sets} WHERE id = $${values.length} RETURNING *`,
-            values
-        );
-        if (!result.rows[0]) return error(res, "Plan not found", 404);
-        return success(res, "Subscription plan updated", result.rows[0]);
+        const existing = await SubscriptionModel.getPlanById(req.params.id);
+        if (!existing) return error(res, "Plan not found", 404);
+
+        const normalized = AdminPaymentController.validateSubscriptionPlanPayload(payload, existing);
+        const updateFields = {};
+        for (const key of keys) {
+            updateFields[key] = normalized[key];
+        }
+        if (keys.includes("duration_days") || keys.includes("duration_hours")) {
+            updateFields.duration_days = normalized.duration_days;
+            updateFields.duration_hours = normalized.duration_hours;
+        }
+
+        const updated = await SubscriptionModel.updatePlan(req.params.id, updateFields);
+        return success(res, "Subscription plan updated", updated);
     } catch (err) {
-        return error(res, err.message, 500);
+        return error(res, err.message, err.statusCode || 500);
     }
 });
 
 router.delete("/admin/subscriptions/plans/:id", adminAuthMiddleware, async (req, res) => {
     try {
+        if (!PLAN_UUID_REGEX.test(String(req.params.id || "").trim())) {
+            return error(res, "Valid plan ID UUID is required", 400);
+        }
         const result = await db.query("DELETE FROM subscription_plans WHERE id = $1 RETURNING id", [req.params.id]);
         if (!result.rows[0]) return error(res, "Plan not found", 404);
         return success(res, "Subscription plan deleted");
     } catch (err) {
+        if (err && err.code === "23503") {
+            return error(res, "Cannot delete plan because drivers have subscriptions for it. Disable it instead.", 409);
+        }
         return error(res, err.message, 500);
     }
 });

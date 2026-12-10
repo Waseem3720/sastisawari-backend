@@ -40,9 +40,10 @@ const OfferController = {
                 return error(res, `Offered fare cannot be below minimum accepted fare (Rs ${minAcceptAmount})`, 400);
             }
 
-            const subCheck = await paymentDb.checkDriverSubscriptionEligibility(driverUserId);
+            const inFlightCount = await RideModel.countInFlightDriverRides(driverUserId);
+            const subCheck = await paymentDb.checkDriverSubscriptionEligibility(driverUserId, { inFlightCount });
             if (subCheck.required && !subCheck.eligible) {
-                return error(res, "Active driver subscription plan is required to submit ride offers", 403);
+                return error(res, "Active driver subscription plan or remaining booking quota is required to submit ride offers", 403);
             }
 
             const { offer, isAutoAccepted, passenger_user_id, ride } = await OfferModel.createOffer({

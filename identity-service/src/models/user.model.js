@@ -142,7 +142,7 @@ const UserModel = {
 
     async listCustomers({ limit = 20, offset = 0, search = "" }) {
         let query = `SELECT id, full_name AS name, phone_number AS phone, email, gender, avatar_url AS image,
-                            status, (status = 'active') AS active, 0 AS "walletBalance", 0 AS "loyaltyPoints",
+                            status, (status = 'active') AS active, 0 AS "loyaltyPoints",
                             rating_avg AS rating, total_trips_completed AS rides, referral_code, created_at AS "memberSince"
                      FROM users
                      WHERE primary_role = 'passenger'`;

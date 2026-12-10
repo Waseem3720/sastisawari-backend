@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const db = require("../config/db");
+const paymentDb = require("../config/paymentDb");
 const UserModel = require("../models/user.model");
 const DriverModel = require("../models/driver.model");
 const { formatPakistaniPhone, isValidOTP } = require("../validators/auth.validator");
@@ -205,11 +206,12 @@ const AuthController = {
 
             if (!user) {
                 isNewUser = true;
+                let referrer = null;
                 let referrerUserId = null;
 
                 // Validate referral code if provided
                 if (referral_code) {
-                    const referrer = await UserModel.findByReferralCode(referral_code.toUpperCase());
+                    referrer = await UserModel.findByReferralCode(String(referral_code).trim().toUpperCase());
                     if (referrer) {
                         referrerUserId = referrer.id;
                     }
@@ -229,6 +231,10 @@ const AuthController = {
                 // If user registered as driver and has an upline referrer, build the transitive MLM closure
                 if (referrerUserId && initial_role === "driver") {
                     await DriverModel.addReferralClosure(referrerUserId, user.id);
+                }
+
+                if (referrer) {
+                    void paymentDb.awardSignupReferralCredit({ referrer, newUser: user });
                 }
             }
 
@@ -293,12 +299,18 @@ const AuthController = {
             const user = await UserModel.findById(req.user.id);
             if (!user) return error(res, "User not found", 404);
 
-            // Switching to driver requires verification check
-            if (target_role === "driver" && !user.is_driver_verified) {
-                // If not verified, ensure profile exists so driver can proceed to KYC
-                let profile = await DriverModel.findByUserId(user.id);
-                if (!profile) {
-                    await DriverModel.createOrUpdateProfile(user.id, {});
+            // Switching to driver ensures profile and referral hierarchy exist so driver can proceed to KYC
+            if (target_role === "driver") {
+                let profileCreated = false;
+                if (!user.is_driver_verified) {
+                    const profile = await DriverModel.findByUserId(user.id);
+                    if (!profile) {
+                        await DriverModel.createOrUpdateProfile(user.id, {});
+                        profileCreated = true;
+                    }
+                }
+                if (!profileCreated) {
+                    await DriverModel.syncReferralHierarchy(user.id);
                 }
             }
 
@@ -380,9 +392,10 @@ const AuthController = {
 
             if (!user) {
                 isNewUser = true;
+                let referrer = null;
                 let referrerUserId = null;
                 if (referral_code) {
-                    const referrer = await UserModel.findByReferralCode(String(referral_code).trim().toUpperCase());
+                    referrer = await UserModel.findByReferralCode(String(referral_code).trim().toUpperCase());
                     if (referrer) referrerUserId = referrer.id;
                 }
 
@@ -402,6 +415,10 @@ const AuthController = {
 
                 if (referrerUserId && initial_role === "driver") {
                     await DriverModel.addReferralClosure(referrerUserId, user.id);
+                }
+
+                if (referrer) {
+                    void paymentDb.awardSignupReferralCredit({ referrer, newUser: user });
                 }
             }
 

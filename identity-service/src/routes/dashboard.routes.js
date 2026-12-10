@@ -119,20 +119,101 @@ GENERIC_TYPES.forEach((type) => {
     });
 });
 
-// Incentive hierarchy — referral upline tree (identity DB).
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function mapHierarchyRow(row) {
+    const rawStatus = String(row.status || "active");
+    const statusLabel = rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1).toLowerCase();
+    const typeLabel = row.primary_role === "driver" ? "Driver" : "Passenger";
+    const referredBy = row.referrer_name || row.referrer_code || row.referrer_phone || "—";
+
+    return {
+        id: row.id,
+        user_id: row.id,
+        name: row.full_name || row.phone_number || row.email || row.referral_code || "Unnamed User",
+        full_name: row.full_name || null,
+        phone_number: row.phone_number || null,
+        type: typeLabel,
+        referralCode: row.referral_code || "—",
+        referral_code: row.referral_code || null,
+        referredBy,
+        referredByCode: row.referrer_code || null,
+        referred_by_user_id: row.referred_by_user_id || null,
+        level: Number(row.depth ?? 0),
+        depth: Number(row.depth ?? 0),
+        directReferrals: Number(row.direct_referrals_count ?? 0),
+        totalRides: Number(row.total_trips_completed ?? 0),
+        status: statusLabel
+    };
+}
+
+// Incentive hierarchy — full referral directory or specific user's 20-level upline chain.
 router.get("/admin/incentives/hierarchy", adminAuthMiddleware, async (req, res) => {
     try {
-        const { userId } = req.query;
-        if (!userId) return success(res, "Hierarchy seed retrieved", []);
-        const tree = await db.query(
-            `SELECT drt.depth, drt.ancestor_driver_id AS user_id, u.full_name, u.phone_number, u.referral_code
-             FROM driver_referral_tree drt
-             JOIN users u ON drt.ancestor_driver_id = u.id
-             WHERE drt.descendant_driver_id = $1 AND drt.depth <= 20
-             ORDER BY drt.depth ASC`,
-            [userId]
+        const userId = String(req.query.userId || "").trim();
+        if (userId) {
+            if (!UUID_REGEX.test(userId)) {
+                return error(res, "Valid userId UUID is required", 400);
+            }
+            const tree = await db.query(
+                `SELECT u.id,
+                        u.full_name,
+                        u.phone_number,
+                        u.email,
+                        u.primary_role,
+                        u.referral_code,
+                        u.status,
+                        u.total_trips_completed,
+                        u.referred_by_user_id,
+                        ref.full_name AS referrer_name,
+                        ref.referral_code AS referrer_code,
+                        ref.phone_number AS referrer_phone,
+                        drt.depth::int AS depth,
+                        (SELECT COUNT(*)::int FROM users d WHERE d.referred_by_user_id = u.id) AS direct_referrals_count
+                 FROM driver_referral_tree drt
+                 JOIN users u ON drt.ancestor_driver_id = u.id
+                 LEFT JOIN users ref ON ref.id = u.referred_by_user_id
+                 WHERE drt.descendant_driver_id = $1 AND drt.depth <= 20
+                 ORDER BY drt.depth ASC`,
+                [userId]
+            );
+            return success(res, "Hierarchy tree retrieved", tree.rows.map(mapHierarchyRow));
+        }
+
+        const directory = await db.query(
+            `SELECT u.id,
+                    u.full_name,
+                    u.phone_number,
+                    u.email,
+                    u.primary_role,
+                    u.referral_code,
+                    u.status,
+                    u.total_trips_completed,
+                    u.referred_by_user_id,
+                    ref.full_name AS referrer_name,
+                    ref.referral_code AS referrer_code,
+                    ref.phone_number AS referrer_phone,
+                    COALESCE(
+                        (SELECT MAX(drt.depth) FROM driver_referral_tree drt WHERE drt.descendant_driver_id = u.id),
+                        CASE WHEN u.referred_by_user_id IS NOT NULL THEN 1 ELSE 0 END
+                    )::int AS depth,
+                    (SELECT COUNT(*)::int FROM users d WHERE d.referred_by_user_id = u.id) AS direct_referrals_count
+             FROM users u
+             LEFT JOIN users ref ON ref.id = u.referred_by_user_id
+             WHERE u.primary_role IN ('passenger', 'driver')
+               AND (
+                   u.referred_by_user_id IS NOT NULL
+                   OR EXISTS (SELECT 1 FROM users child WHERE child.referred_by_user_id = u.id)
+                   OR EXISTS (
+                       SELECT 1 FROM driver_referral_tree drt
+                       WHERE drt.ancestor_driver_id = u.id OR drt.descendant_driver_id = u.id
+                   )
+               )
+             ORDER BY depth ASC, direct_referrals_count DESC, u.created_at DESC
+             LIMIT 500`
         );
-        return success(res, "Hierarchy tree retrieved", tree.rows);
+
+        return success(res, "Hierarchy directory retrieved", directory.rows.map(mapHierarchyRow));
     } catch (err) {
         return error(res, err.message, 500);
     }
@@ -176,6 +257,20 @@ router.put("/admin/settings/:key", adminAuthMiddleware, async (req, res) => {
                 return error(res, "Invalid mapType. Allowed options are 'Mapbox' or 'Google Map'.", 400);
             }
             payload.mapType = requestedType;
+        }
+        if (req.params.key === "sasti-sawari-driver-incentive" && Object.prototype.hasOwnProperty.call(payload, "negativeThreshold")) {
+            const rawThreshold = payload.negativeThreshold;
+            const isBlankString = typeof rawThreshold === "string" && rawThreshold.trim() === "";
+            const parsedThreshold = (
+                rawThreshold === null ||
+                typeof rawThreshold === "boolean" ||
+                typeof rawThreshold === "object" ||
+                isBlankString
+            ) ? NaN : Number(rawThreshold);
+            if (!Number.isFinite(parsedThreshold) || parsedThreshold < 0) {
+                return error(res, "Invalid negativeThreshold. Must be a finite non-negative number.", 400);
+            }
+            payload.negativeThreshold = parsedThreshold;
         }
         const saved = await saveEncryptedSetting(req.params.key, payload);
         return success(

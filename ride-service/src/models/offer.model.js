@@ -1,5 +1,19 @@
 const db = require("../config/db");
+const paymentDb = require("../config/paymentDb");
+const RideModel = require("./ride.model");
 const { createHttpError, normalizeUuid } = require("../utils/validation");
+
+async function assertDriverBookingQuotaWithinTx(client, driverUserId) {
+    await client.query(
+        "SELECT pg_advisory_xact_lock(hashtext('driver_booking:' || $1::text))",
+        [driverUserId]
+    );
+    const inFlightCount = await RideModel.countInFlightDriverRides(driverUserId, client);
+    const subCheck = await paymentDb.checkDriverSubscriptionEligibility(driverUserId, { inFlightCount });
+    if (subCheck.required && !subCheck.eligible) {
+        throw createHttpError("Active driver subscription booking quota reached or expired", 403);
+    }
+}
 
 const OfferModel = {
     async createOffer({
@@ -63,6 +77,8 @@ const OfferModel = {
             if (duplicateRes.rows[0]) {
                 throw createHttpError("You already have an active offer for this ride", 409);
             }
+
+            await assertDriverBookingQuotaWithinTx(client, normalizedDriverId);
 
             const offerRes = await client.query(
                 `INSERT INTO ride_offers (
@@ -171,6 +187,9 @@ const OfferModel = {
             if (new Date(offer.expires_at).getTime() <= Date.now()) {
                 throw createHttpError("Offer has expired", 400);
             }
+
+            const offerDriverId = normalizeUuid(offer.driver_user_id);
+            await assertDriverBookingQuotaWithinTx(client, offerDriverId);
 
             // 1. Atomically mark chosen offer accepted
             const acceptedOfferRes = await client.query(

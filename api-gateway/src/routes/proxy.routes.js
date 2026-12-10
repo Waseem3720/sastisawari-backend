@@ -39,6 +39,7 @@ function setupProxies(app) {
     app.use("/api/v1/rides", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/support", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/admin/bookings", createProxyMiddleware(proxyOptions(config.services.ride)));
+    app.use("/api/v1/admin/settlements", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/admin/zones", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/admin/rental-packages", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/admin/rental", createProxyMiddleware(proxyOptions(config.services.ride)));

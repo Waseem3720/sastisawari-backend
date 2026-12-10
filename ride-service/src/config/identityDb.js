@@ -174,11 +174,50 @@ async function attachDriverSummaries(records) {
     });
 }
 
+async function findUsersContactsByIds(userIds) {
+    const map = {};
+    if (!identityPool || !Array.isArray(userIds) || userIds.length === 0) {
+        return map;
+    }
+
+    const uniqueIds = [];
+    const seen = new Set();
+    for (const id of userIds) {
+        if (!isValidUuid(id)) continue;
+        const normalized = normalizeUuid(id);
+        if (!seen.has(normalized)) {
+            seen.add(normalized);
+            uniqueIds.push(normalized);
+        }
+    }
+
+    if (uniqueIds.length === 0) return map;
+
+    try {
+        const res = await identityPool.query(
+            `SELECT id, full_name, phone_number, email
+             FROM users
+             WHERE id = ANY($1::uuid[])`,
+            [uniqueIds]
+        );
+        for (const row of res.rows) {
+            if (row.id) {
+                map[normalizeUuid(row.id)] = row;
+            }
+        }
+        return map;
+    } catch (err) {
+        console.warn("Failed to fetch user contacts from Identity DB:", err.message);
+        return map;
+    }
+}
+
 module.exports = {
     pool: identityPool,
     query: (text, params) => identityPool.query(text, params),
     findDriverEligibility,
     findDriversSummaryByUserIds,
     getDriverSummary,
-    attachDriverSummaries
+    attachDriverSummaries,
+    findUsersContactsByIds
 };

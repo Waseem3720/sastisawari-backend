@@ -21,7 +21,7 @@ function verifyGatewaySignature({ gateway, amount, txnRef, userId, integritySalt
     return crypto.timingSafeEqual(providedBuf, expectedBuf);
 }
 
-async function settleTopupInTx({ client, paymentLog, gateway, depositAmount, userId, userType, rawResponse, gatewayTxnRef }) {
+async function settleTopupInTx({ client, paymentLog, gateway, depositAmount, userId, rawResponse, gatewayTxnRef }) {
     const settledLog = paymentLog
         ? await GatewayModel.updatePaymentStatus(paymentLog.id, "completed", gatewayTxnRef, rawResponse, client)
         : await GatewayModel.logPayment({
@@ -35,7 +35,6 @@ async function settleTopupInTx({ client, paymentLog, gateway, depositAmount, use
 
     const result = await WalletModel.modifyBalance({
         userId,
-        user_type: userType,
         amount: depositAmount,
         txn_type: "credit",
         category: "deposit",
@@ -51,8 +50,7 @@ const WalletController = {
     // GET /api/v1/wallet/balance
     async getBalance(req, res) {
         try {
-            const userType = req.user.primary_role === "driver" ? "driver" : "passenger";
-            const wallet = await WalletModel.getOrCreateWallet(req.user.id, userType);
+            const wallet = await WalletModel.getOrCreateWallet(req.user.id);
 
             return success(res, "Wallet balance retrieved", {
                 wallet_id: wallet.id,
@@ -62,7 +60,7 @@ const WalletController = {
                 is_locked: wallet.is_locked
             });
         } catch (err) {
-            return error(res, err.message, 500);
+            return error(res, err.message, err.statusCode || 500);
         }
     },
 
@@ -163,7 +161,6 @@ const WalletController = {
                 }
             }
 
-            const userType = req.user.primary_role === "driver" ? "driver" : "passenger";
             const client = await db.pool.connect();
             let result;
             try {
@@ -185,7 +182,6 @@ const WalletController = {
                     gateway: normalizedGateway,
                     depositAmount,
                     userId: req.user.id,
-                    userType,
                     gatewayTxnRef: txnRef,
                     rawResponse: {
                         mode: isSandbox ? "sandbox" : "live",
@@ -256,7 +252,6 @@ const WalletController = {
                 callbackUrl
             });
 
-            const userType = req.user.primary_role === "driver" ? "driver" : "passenger";
             await client.query("BEGIN");
 
             const duplicate = await GatewayModel.lockByTxnRef(normalizedGateway, txnRef, client);
@@ -282,7 +277,6 @@ const WalletController = {
             if (initiation.settled) {
                 walletResult = await WalletModel.modifyBalance({
                     userId: req.user.id,
-                    user_type: userType,
                     amount: depositAmount,
                     txn_type: "credit",
                     category: "deposit",
@@ -381,14 +375,12 @@ const WalletController = {
             let finalStatus = locked.status;
             let walletResult = null;
             if (inquiry.settled) {
-                const userType = req.user.primary_role === "driver" ? "driver" : "passenger";
                 const settled = await settleTopupInTx({
                     client,
                     paymentLog: locked,
                     gateway: locked.gateway,
                     depositAmount: Number(locked.amount),
                     userId: locked.user_id,
-                    userType,
                     gatewayTxnRef: locked.gateway_txn_ref,
                     rawResponse: { ...(locked.raw_gateway_response || {}), inquiry: inquiry.raw }
                 });
@@ -497,16 +489,12 @@ const WalletController = {
                 });
             }
 
-            const walletRes = await client.query("SELECT user_type FROM wallets WHERE user_id = $1", [locked.user_id]);
-            const userType = walletRes.rows[0]?.user_type || "passenger";
-
             const settled = await settleTopupInTx({
                 client,
                 paymentLog: locked,
                 gateway: normalizedGateway,
                 depositAmount: Number(locked.amount),
                 userId: locked.user_id,
-                userType,
                 gatewayTxnRef: txnRef,
                 rawResponse: { ...(locked.raw_gateway_response || {}), callback: payload }
             });
@@ -552,7 +540,7 @@ const WalletController = {
 
             return success(res, `Admin manual adjustment of Rs ${amount} applied successfully`, result);
         } catch (err) {
-            return error(res, err.message, 500);
+            return error(res, err.message, err.statusCode || 500);
         }
     }
 };

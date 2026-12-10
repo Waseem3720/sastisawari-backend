@@ -7,6 +7,7 @@ const { adminAuthMiddleware } = require("../middleware/auth.middleware");
 
 // Administrative Wallet Top-up & Overrides
 router.post("/admin/wallets/manual-adjustment", adminAuthMiddleware, WalletController.adminManualAdjustment);
+router.post("/admin/wallets/reconcile-thresholds", adminAuthMiddleware, AdminPaymentController.reconcileWalletThresholds);
 
 // Payout Verification Queue
 router.get("/admin/payout-requests", adminAuthMiddleware, PayoutController.adminListPayouts);
