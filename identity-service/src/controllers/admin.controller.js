@@ -194,9 +194,14 @@ const AdminController = {
             const walletBalances = await paymentDb.getWalletBalancesByUserIds(
                 customers.map((customer) => customer.id)
             );
+            // One batch lookup: loyalty points live in the Payment DB too.
+            const loyaltyPoints = await paymentDb.getLoyaltyPointsByUserIds(
+                customers.map((customer) => customer.id)
+            );
             const withBalances = customers.map((customer) => ({
                 ...customer,
-                walletBalance: walletBalances[String(customer.id)] ?? 0
+                walletBalance: walletBalances[String(customer.id)] ?? 0,
+                loyaltyPoints: loyaltyPoints[String(customer.id)] ?? 0
             }));
 
             return success(res, "Customers retrieved", withBalances);

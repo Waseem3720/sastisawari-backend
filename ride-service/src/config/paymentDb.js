@@ -2,6 +2,10 @@ const { Pool } = require("pg");
 require("dotenv").config();
 const identityDb = require("./identityDb");
 
+// SastiSawari supports only the subscription-only business model.
+// Per-ride commission is disabled; a stored commission or hybrid value is not honored.
+const SUPPORTED_BUSINESS_MODEL = "subscription_only";
+
 const connectionString = process.env.PAYMENT_DATABASE_URL || "";
 
 let pool = null;
@@ -173,7 +177,10 @@ async function getFinancialSettings({ throwOnError = false } = {}) {
     }
     try {
         const res = await pool.query("SELECT * FROM platform_financial_settings LIMIT 1");
-        return res.rows[0] || null;
+        const row = res.rows[0] || null;
+        if (!row) return null;
+        // Legacy rows may still hold a commission or hybrid value. Use the enforced model.
+        return { ...row, stored_business_model: row.business_model ?? null, business_model: SUPPORTED_BUSINESS_MODEL };
     } catch (err) {
         if (!throwOnError && ["3D000", "42P01", "ECONNREFUSED"].includes(err.code)) {
             return null;
@@ -194,16 +201,6 @@ async function checkDriverSubscriptionEligibility(driverUserId, { inFlightCount 
             503
         );
     }
-    if (settings.business_model !== "subscription_only") {
-        return {
-            required: false,
-            eligible: true,
-            business_model: settings.business_model,
-            subscription: null,
-            bookings_remaining: null
-        };
-    }
-
     const reservedCount = Math.max(0, parseInt(inFlightCount, 10) || 0);
     let res;
     try {
@@ -228,7 +225,7 @@ async function checkDriverSubscriptionEligibility(driverUserId, { inFlightCount 
         return {
             required: true,
             eligible: false,
-            business_model: settings.business_model,
+            business_model: SUPPORTED_BUSINESS_MODEL,
             subscription: null,
             bookings_remaining: 0
         };
@@ -243,7 +240,7 @@ async function checkDriverSubscriptionEligibility(driverUserId, { inFlightCount 
     return {
         required: true,
         eligible,
-        business_model: settings.business_model,
+        business_model: SUPPORTED_BUSINESS_MODEL,
         subscription: eligible
             ? {
                 ...rawSub,
@@ -362,86 +359,12 @@ async function settleCompletedRideFinancials({ driverUserId, rideId, agreedFare 
         throw createSettlementError("PAYMENT_DATABASE_URL is not configured; cannot settle completed ride", "PAYMENT_DB_UNCONFIGURED", 503);
     }
 
-    // Separate committed transaction ensures subscription usage cannot be rolled back by commission/loyalty failures
+    // Separate committed transaction ensures subscription usage cannot be rolled back by loyalty failures
     const usageResult = await consumeRideSubscriptionBooking({ driverUserId, rideId });
     const subscriptionUsedIncremented = Boolean(usageResult.subscriptionUsedIncremented);
-    const settings = usageResult.settings;
 
-    const rate = Number(settings.commission_rate_percent || 0);
-    const shouldChargeCommission =
-        Number.isFinite(rate) && rate > 0 && Number(agreedFare) > 0 &&
-        (settings.business_model === "commission" || (settings.business_model === "hybrid" && !subscriptionUsedIncremented));
-
-    if (!shouldChargeCommission) {
-        return { commissionCharged: 0, subscriptionUsedIncremented };
-    }
-
-    const fee = Number(((Number(agreedFare) * rate) / 100).toFixed(2));
-    if (fee <= 0) {
-        return { commissionCharged: 0, subscriptionUsedIncremented };
-    }
-
-    const normalizedRideId = String(rideId).trim().toLowerCase();
-    const normalizedDriverId = String(driverUserId).trim().toLowerCase();
-    const client = await pool.connect();
-    let commissionCharged = 0;
-
-    try {
-        await client.query("BEGIN");
-
-        await client.query(
-            "SELECT pg_advisory_xact_lock(hashtext('ride_settle:' || $1::text))",
-            [normalizedRideId]
-        );
-
-        const wallet = await lockOrCreateWalletInTx(client, normalizedDriverId);
-
-        const dup = await client.query(
-            `SELECT amount FROM wallet_transactions
-             WHERE reference_id = $1 AND category = 'commission_deduction'
-             LIMIT 1`,
-            [normalizedRideId]
-        );
-        if (dup.rows[0]) {
-            commissionCharged = Number(dup.rows[0].amount || fee);
-        } else {
-            if (wallet.is_locked) {
-                throw createSettlementError(
-                    `Driver wallet is locked; cannot deduct Rs ${fee} platform commission for ride ${normalizedRideId}`,
-                    "WALLET_LOCKED"
-                );
-            }
-            const currentBal = Number(wallet.current_balance);
-            const newBal = Number((currentBal - fee).toFixed(2));
-            const maxNeg = Number(wallet.negative_threshold || 0);
-            if (newBal < -maxNeg) {
-                throw createSettlementError(
-                    `Driver wallet overdraft limit exceeded (Max overdraft: Rs ${maxNeg}); cannot deduct Rs ${fee} commission for ride ${normalizedRideId}`,
-                    "OVERDRAFT_LIMIT_EXCEEDED"
-                );
-            }
-
-            await client.query(
-                "UPDATE wallets SET current_balance = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-                [wallet.id, newBal]
-            );
-            await client.query(
-                `INSERT INTO wallet_transactions (
-                    wallet_id, amount, txn_type, category, balance_before, balance_after, reference_id, description
-                 ) VALUES ($1, $2, 'debit', 'commission_deduction', $3, $4, $5, $6)`,
-                [wallet.id, fee, currentBal, newBal, normalizedRideId, `Platform commission (${rate}%) for ride ${normalizedRideId}`]
-            );
-            commissionCharged = fee;
-        }
-
-        await client.query("COMMIT");
-        return { commissionCharged, subscriptionUsedIncremented };
-    } catch (err) {
-        await client.query("ROLLBACK").catch(() => { });
-        throw err;
-    } finally {
-        client.release();
-    }
+    // Subscription-only model: no per-ride commission or fare deduction is created.
+    return { commissionCharged: 0, subscriptionUsedIncremented };
 }
 
 async function awardRideLoyaltyPoints({ customerUserId, rideId }) {

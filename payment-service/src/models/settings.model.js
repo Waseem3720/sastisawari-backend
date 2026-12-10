@@ -1,5 +1,11 @@
 const db = require("../config/db");
 
+// SastiSawari supports only the subscription-only business model.
+// Per-ride commission is disabled: commission and hybrid models cannot be activated.
+const SUPPORTED_BUSINESS_MODEL = "subscription_only";
+const UNSUPPORTED_BUSINESS_MODEL_MESSAGE =
+    "Unsupported business_model. SastiSawari supports only \"subscription_only\"; per-ride commission is disabled.";
+
 let financialColsEnsured = false;
 async function ensureFinancialColumns() {
     if (financialColsEnsured) return;
@@ -28,6 +34,43 @@ function parseNonNegativeThreshold(value, fieldName) {
         throw createFinancialError(`${fieldName} must be a finite non-negative number (>= 0)`, 400);
     }
     return Number(num.toFixed(2));
+}
+
+function normalizeBusinessModel(value) {
+    if (value === undefined || value === null || value === "") {
+        return undefined;
+    }
+    if (typeof value !== "string" || value.trim().toLowerCase() !== SUPPORTED_BUSINESS_MODEL) {
+        throw createFinancialError(UNSUPPORTED_BUSINESS_MODEL_MESSAGE, 400);
+    }
+    return SUPPORTED_BUSINESS_MODEL;
+}
+
+function normalizeCommissionRate(value) {
+    if (value === undefined || value === null || value === "") {
+        return undefined;
+    }
+    const num = Number(value);
+    if (typeof value === "boolean" || !Number.isFinite(num) || num < 0 || num > 100) {
+        throw createFinancialError("commission_rate_percent must be a number between 0 and 100", 400);
+    }
+    if (num !== 0) {
+        throw createFinancialError(
+            "Per-ride commission is disabled: commission_rate_percent must be 0 under the subscription_only business model",
+            400
+        );
+    }
+    return 0;
+}
+
+// Existing rows may still hold a legacy model value. Reads always report the enforced model.
+function withEffectiveBusinessModel(row) {
+    if (!row) return row;
+    return {
+        ...row,
+        stored_business_model: row.business_model ?? null,
+        business_model: SUPPORTED_BUSINESS_MODEL
+    };
 }
 
 async function reconcileWalletsWithAuthoritativeDrivers({
@@ -99,7 +142,7 @@ const SettingsModel = {
     async getFinancialSettings() {
         await ensureFinancialColumns();
         const res = await db.query("SELECT * FROM platform_financial_settings LIMIT 1");
-        return res.rows[0] || null;
+        return withEffectiveBusinessModel(res.rows[0] || null);
     },
 
     async requireFinancialSettings() {
@@ -167,6 +210,15 @@ const SettingsModel = {
             );
         }
 
+        const normalizedModel = normalizeBusinessModel(data.business_model);
+        if (normalizedModel !== undefined) {
+            normalizedPayload.business_model = normalizedModel;
+        }
+        const normalizedCommissionRate = normalizeCommissionRate(data.commission_rate_percent);
+        if (normalizedCommissionRate !== undefined) {
+            normalizedPayload.commission_rate_percent = normalizedCommissionRate;
+        }
+
         const client = await db.pool.connect();
         try {
             await client.query("BEGIN");
@@ -210,6 +262,8 @@ const SettingsModel = {
                     "loyalty_conversion_rate",
                     "min_redeemable_points"
                 ];
+                // A new settings row is always created under the enforced model.
+                normalizedPayload.business_model = SUPPORTED_BUSINESS_MODEL;
                 const keys = allowed.filter(
                     (key) => normalizedPayload[key] !== undefined && normalizedPayload[key] !== null && normalizedPayload[key] !== ""
                 );
@@ -227,8 +281,8 @@ const SettingsModel = {
             } else {
                 const updateRes = await client.query(
                     `UPDATE platform_financial_settings
-                     SET business_model = COALESCE($2, business_model),
-                         commission_rate_percent = COALESCE($3, commission_rate_percent),
+                     SET business_model = $2,
+                         commission_rate_percent = COALESCE($3, 0),
                          cancellation_charge_type = COALESCE($4, cancellation_charge_type),
                          cancellation_charge_value = COALESCE($5, cancellation_charge_value),
                          cancellation_charge_status = COALESCE($6, cancellation_charge_status),
@@ -244,7 +298,7 @@ const SettingsModel = {
                      RETURNING *`,
                     [
                         current.id,
-                        normalizedPayload.business_model ?? null,
+                        SUPPORTED_BUSINESS_MODEL,
                         normalizedPayload.commission_rate_percent ?? null,
                         normalizedPayload.cancellation_charge_type ?? null,
                         normalizedPayload.cancellation_charge_value ?? null,

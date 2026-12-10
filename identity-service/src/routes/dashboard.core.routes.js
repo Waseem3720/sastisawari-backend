@@ -266,7 +266,14 @@ router.post("/admin/drivers/:id/wallet/topup", adminAuthMiddleware, async (req, 
             amount,
             description: "Admin driver wallet top-up"
         });
-        return success(res, "Driver wallet topped up", { balance });
+        // `driver` lets the dashboard store update the row straight away (driverAction reads response.driver).
+        return success(res, "Driver wallet topped up", {
+            balance,
+            driver: {
+                id: req.params.id,
+                walletBalance: Number(balance)
+            }
+        });
     } catch (err) {
         return error(res, err.message, err.statusCode || 500);
     }

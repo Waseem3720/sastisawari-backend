@@ -341,6 +341,33 @@ async function getWalletBalancesByUserIds(userIds = []) {
 }
 
 /**
+ * Batch loyalty points lookup for admin list endpoints (one query, not one per user).
+ * Returns a plain object keyed by user id. Customers without a loyalty account are
+ * left out, so callers fall back to 0. Never throws: if the Payment DB is unavailable
+ * the admin list still loads, with 0 points.
+ */
+async function getLoyaltyPointsByUserIds(userIds = []) {
+    if (!paymentPool) return {};
+
+    const ids = [...new Set((userIds || []).filter(Boolean).map((id) => String(id)))];
+    if (ids.length === 0) return {};
+
+    try {
+        const res = await query(
+            "SELECT customer_user_id, points_balance FROM customer_loyalty_accounts WHERE customer_user_id::text = ANY($1::text[])",
+            [ids]
+        );
+        return res.rows.reduce((points, row) => {
+            points[String(row.customer_user_id)] = Number(row.points_balance || 0);
+            return points;
+        }, {});
+    } catch (err) {
+        console.error("Failed to load loyalty points for admin list:", err.message);
+        return {};
+    }
+}
+
+/**
  * Credits a user's wallet for Admin dashboard top-ups using authoritative verification status
  * and centrally configured negative_threshold on wallet initialization.
  */
@@ -393,5 +420,6 @@ module.exports = {
     awardSignupReferralCredit,
     syncDriverWalletThreshold,
     creditUserWalletAdmin,
-    getWalletBalancesByUserIds
+    getWalletBalancesByUserIds,
+    getLoyaltyPointsByUserIds
 };
