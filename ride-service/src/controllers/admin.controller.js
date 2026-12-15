@@ -70,8 +70,12 @@ const AdminRideController = {
             const verticalTable = verticalTables[ride.service_type];
             if (verticalTable) {
                 try {
-                    const verticalResult = await db.query(`SELECT * FROM ${verticalTable} WHERE ride_id = $1`, [ride.id]);
-                    vertical = verticalResult.rows[0] || null;
+                    if (ride.service_type === "city_to_city") {
+                        vertical = await VerticalModel.getCityToCityDetails(ride.id);
+                    } else {
+                        const verticalResult = await db.query(`SELECT * FROM ${verticalTable} WHERE ride_id = $1`, [ride.id]);
+                        vertical = verticalResult.rows[0] || null;
+                    }
                 } catch (err) {
                     vertical = null;
                 }

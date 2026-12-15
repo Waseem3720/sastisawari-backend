@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS rides (
     cancelled_at TIMESTAMP WITH TIME ZONE,
     started_at TIMESTAMP WITH TIME ZONE,
     completed_at TIMESTAMP WITH TIME ZONE,
+    scheduled_pickup_at TIMESTAMP WITH TIME ZONE,
+    idempotency_key VARCHAR(120),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -106,6 +108,8 @@ CREATE INDEX IF NOT EXISTS idx_rides_passenger ON rides(passenger_user_id);
 CREATE INDEX IF NOT EXISTS idx_rides_driver ON rides(driver_user_id);
 CREATE INDEX IF NOT EXISTS idx_rides_service ON rides(service_type);
 CREATE INDEX IF NOT EXISTS idx_rides_created_at ON rides(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_rides_scheduled_pickup ON rides(scheduled_pickup_at) WHERE scheduled_pickup_at IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rides_passenger_idempotency ON rides(passenger_user_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 -- =====================================================================
 -- 1b. Durable Ride Completion Financial Settlement Ledger
@@ -170,6 +174,92 @@ CREATE TABLE IF NOT EXISTS ride_offers (
 CREATE INDEX IF NOT EXISTS idx_ride_offers_ride ON ride_offers(ride_id);
 CREATE INDEX IF NOT EXISTS idx_ride_offers_driver ON ride_offers(driver_user_id);
 
+CREATE TABLE IF NOT EXISTS intercity_cities (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name VARCHAR(100) NOT NULL,
+    latitude NUMERIC(10, 6) NOT NULL CHECK (latitude BETWEEN -90 AND 90),
+    longitude NUMERIC(10, 6) NOT NULL CHECK (longitude BETWEEN -180 AND 180),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_intercity_cities_norm_name
+    ON intercity_cities (LOWER(TRIM(REGEXP_REPLACE(name, '\s+', ' ', 'g'))));
+
+CREATE TABLE IF NOT EXISTS intercity_corridors (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    origin_city_id UUID NOT NULL REFERENCES intercity_cities(id) ON DELETE RESTRICT,
+    destination_city_id UUID NOT NULL REFERENCES intercity_cities(id) ON DELETE RESTRICT,
+    vehicle_type_code VARCHAR(30),
+    base_fare NUMERIC(10, 2) NOT NULL CHECK (base_fare >= 0),
+    included_distance_km NUMERIC(8, 2) NOT NULL CHECK (included_distance_km >= 0),
+    extra_per_km_rate NUMERIC(10, 2) NOT NULL CHECK (extra_per_km_rate >= 0),
+    toll_mode VARCHAR(30) NOT NULL DEFAULT 'use_global',
+    toll_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (toll_amount >= 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_intercity_corridor_distinct CHECK (origin_city_id <> destination_city_id),
+    CONSTRAINT chk_intercity_corridor_toll_mode CHECK (
+        toll_mode IN ('use_global', 'included_in_fare', 'charged_separately', 'corridor_calculated')
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_intercity_active_corridor
+    ON intercity_corridors (
+        origin_city_id,
+        destination_city_id,
+        COALESCE(LOWER(TRIM(vehicle_type_code)), '')
+    )
+    WHERE is_active = TRUE;
+
+CREATE TABLE IF NOT EXISTS intercity_settings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    singleton_key VARCHAR(20) UNIQUE NOT NULL DEFAULT 'default',
+    fallback_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    fallback_base_fare NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (fallback_base_fare >= 0),
+    fallback_per_km_rate NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (fallback_per_km_rate >= 0),
+    fallback_min_fare NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (fallback_min_fare >= 0),
+    fallback_min_distance_km NUMERIC(8, 2) NOT NULL DEFAULT 0.00 CHECK (fallback_min_distance_km >= 0),
+    vehicle_rates JSONB NOT NULL DEFAULT '[]'::jsonb,
+    personal_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    personal_multiplier NUMERIC(6, 2) NOT NULL DEFAULT 1.00 CHECK (personal_multiplier > 0),
+    shared_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    shared_pricing_mode VARCHAR(40) NOT NULL DEFAULT 'split_total_by_capacity',
+    shared_per_seat_rate NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (shared_per_seat_rate >= 0),
+    shared_seat_percentage NUMERIC(5, 2) NOT NULL DEFAULT 30.00 CHECK (shared_seat_percentage > 0 AND shared_seat_percentage <= 100),
+    shared_min_seats_per_booking INT NOT NULL DEFAULT 1 CHECK (shared_min_seats_per_booking >= 1),
+    shared_max_seats_per_booking INT NOT NULL DEFAULT 4 CHECK (shared_max_seats_per_booking >= shared_min_seats_per_booking),
+    shared_use_vehicle_seating_capacity BOOLEAN NOT NULL DEFAULT TRUE,
+    motorway_toll_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    default_toll_mode VARCHAR(30) NOT NULL DEFAULT 'included_in_fare',
+    separate_toll_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (separate_toll_amount >= 0),
+    corridor_default_toll_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (corridor_default_toll_amount >= 0),
+    toll_disclosure_note TEXT DEFAULT 'Motorway & toll handling is shown separately in the fare breakdown.',
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS intercity_shared_pools (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    origin_city_id UUID NOT NULL REFERENCES intercity_cities(id) ON DELETE RESTRICT,
+    destination_city_id UUID NOT NULL REFERENCES intercity_cities(id) ON DELETE RESTRICT,
+    travel_date DATE NOT NULL,
+    departure_time_window VARCHAR(50) NOT NULL,
+    vehicle_type_code VARCHAR(30) NOT NULL,
+    total_seats INT NOT NULL CHECK (total_seats >= 1),
+    reserved_seats INT NOT NULL DEFAULT 0 CHECK (reserved_seats >= 0 AND reserved_seats <= total_seats),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_intercity_shared_pool UNIQUE (
+        origin_city_id,
+        destination_city_id,
+        travel_date,
+        departure_time_window,
+        vehicle_type_code
+    )
+);
+
 -- =====================================================================
 -- 4. City to City (Intercity) Specific Details
 -- =====================================================================
@@ -186,7 +276,20 @@ CREATE TABLE IF NOT EXISTS city_to_city_details (
     full_ac_requested BOOLEAN DEFAULT TRUE,
     toll_tax_included BOOLEAN DEFAULT TRUE,
     motorway_only BOOLEAN DEFAULT TRUE,
-    notes_for_driver TEXT
+    notes_for_driver TEXT,
+    origin_city_id UUID REFERENCES intercity_cities(id) ON DELETE SET NULL,
+    destination_city_id UUID REFERENCES intercity_cities(id) ON DELETE SET NULL,
+    corridor_id UUID REFERENCES intercity_corridors(id) ON DELETE SET NULL,
+    shared_pool_id UUID REFERENCES intercity_shared_pools(id) ON DELETE SET NULL,
+    pricing_source VARCHAR(30),
+    estimated_fare_total NUMERIC(10, 2),
+    toll_mode VARCHAR(30),
+    toll_amount NUMERIC(10, 2) DEFAULT 0.00,
+    toll_included_in_fare BOOLEAN DEFAULT TRUE,
+    fare_breakdown JSONB,
+    seats_reserved INT NOT NULL DEFAULT 0,
+    seats_remaining INT,
+    seat_reservation_status VARCHAR(30) DEFAULT 'none'
 );
 
 -- =====================================================================
@@ -350,6 +453,9 @@ CREATE TABLE IF NOT EXISTS dashboard_resources (
 );
 
 CREATE INDEX IF NOT EXISTS idx_dashboard_resources_type ON dashboard_resources(resource_type);
+CREATE INDEX IF NOT EXISTS idx_dashboard_resources_service_key
+    ON dashboard_resources (LOWER(COALESCE(data->>'service_key', data->>'id', '')))
+    WHERE resource_type = 'services';
 
 CREATE TABLE IF NOT EXISTS ride_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

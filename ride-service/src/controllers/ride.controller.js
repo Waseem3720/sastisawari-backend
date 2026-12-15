@@ -1,6 +1,15 @@
+const db = require("../config/db");
 const RideModel = require("../models/ride.model");
 const StopModel = require("../models/stop.model");
 const VerticalModel = require("../models/vertical.model");
+const IntercityModel = require("../models/intercity.model");
+const ServiceModel = require("../models/service.model");
+const { resolveCitiesForCalculation } = require("./intercity.controller");
+const {
+    calculateIntercityFareBreakdown,
+    normalizeVehicleCode,
+    resolveValidatedDistance
+} = require("../services/intercityPricing.service");
 const identityDb = require("../config/identityDb");
 const paymentDb = require("../config/paymentDb");
 const SettlementService = require("../services/settlement.service");
@@ -43,6 +52,259 @@ function computeCancellationFee(ride, financialSettings) {
     return Number(rawValue.toFixed(2));
 }
 
+async function createIntercityBooking({ req, res, body, searchTimerSeconds, minAcceptAmount }) {
+    if (req.user?.primary_role !== "passenger") {
+        return error(res, "Access restricted to passengers", 403);
+    }
+
+    const serviceRow = await ServiceModel.findRowByIdentifier("svc-city-to-city").catch(() => null);
+    if (serviceRow?.data?.status === false) {
+        return error(res, "Intercity service is currently disabled", 400);
+    }
+
+    const verticalInput = body.vertical_data && typeof body.vertical_data === "object" ? body.vertical_data : {};
+    const vehicleCode = normalizeVehicleCode(body.vehicle_type_code);
+    if (!vehicleCode) {
+        return error(res, "vehicle_type_code is required", 400);
+    }
+    const vt = await identityDb.findVehicleTypeByCode(vehicleCode);
+    if (!vt || !vt.is_active) {
+        return error(res, `Vehicle type "${vehicleCode}" is unknown or inactive`, 400);
+    }
+
+    const cityCheck = await resolveCitiesForCalculation({
+        origin_city_id: body.origin_city_id ?? verticalInput.origin_city_id,
+        destination_city_id: body.destination_city_id ?? verticalInput.destination_city_id,
+        pickup_latitude: body.pickup_latitude,
+        pickup_longitude: body.pickup_longitude,
+        destination_latitude: body.destination_latitude,
+        destination_longitude: body.destination_longitude
+    });
+    if (cityCheck.errorMessage) {
+        return error(res, cityCheck.errorMessage, cityCheck.errorStatus);
+    }
+    const { originCity, destCity } = cityCheck;
+
+    const rawScheduledAt = body.scheduled_pickup_at ?? verticalInput.scheduled_pickup_at ?? null;
+    let scheduledPickupAt = null;
+    if (rawScheduledAt !== null && rawScheduledAt !== undefined && String(rawScheduledAt).trim() !== "") {
+        const parsedScheduled = new Date(rawScheduledAt);
+        if (Number.isNaN(parsedScheduled.getTime())) {
+            return error(res, "scheduled_pickup_at must be a valid ISO-8601 timestamp", 400);
+        }
+        if (parsedScheduled.getTime() <= Date.now()) {
+            return error(res, "scheduled_pickup_at must be in the future", 400);
+        }
+        scheduledPickupAt = parsedScheduled.toISOString();
+    }
+
+    let travelDate = verticalInput.travel_date ? String(verticalInput.travel_date).trim() : "";
+    if (!travelDate && scheduledPickupAt) {
+        travelDate = scheduledPickupAt.slice(0, 10);
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(travelDate)) {
+        return error(res, "Valid travel_date (YYYY-MM-DD) is required for Intercity bookings", 400);
+    }
+    if (scheduledPickupAt) {
+        const schedDayMs = Date.parse(`${scheduledPickupAt.slice(0, 10)}T00:00:00Z`);
+        const travelDayMs = Date.parse(`${travelDate}T00:00:00Z`);
+        if (Math.abs(schedDayMs - travelDayMs) > 86400000) {
+            return error(res, "travel_date must align with scheduled_pickup_at", 400);
+        }
+    }
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    if (travelDate < todayUtc) {
+        return error(res, "travel_date cannot be in the past", 400);
+    }
+
+    const departureWindow = String(verticalInput.departure_time_window || "").trim();
+    if (!departureWindow) {
+        return error(res, "departure_time_window is required for Intercity bookings", 400);
+    }
+
+    const rideType = String(verticalInput.ride_type || "personal").trim().toLowerCase();
+    const distanceInfo = resolveValidatedDistance({
+        originCity,
+        destinationCity: destCity,
+        requestedDistanceKm: body.estimated_distance_km,
+        pickupLatitude: body.pickup_latitude,
+        pickupLongitude: body.pickup_longitude,
+        destinationLatitude: body.destination_latitude,
+        destinationLongitude: body.destination_longitude
+    });
+
+    const rawIdempotency = req.get("Idempotency-Key") || body.idempotency_key || null;
+    const idempotencyKey = rawIdempotency ? String(rawIdempotency).trim().slice(0, 120) : null;
+
+    if (idempotencyKey) {
+        const existingRide = await RideModel.findByPassengerIdempotencyKey(req.user.id, idempotencyKey);
+        if (existingRide) {
+            const [existingStops, existingVertical] = await Promise.all([
+                StopModel.getStops(existingRide.id),
+                VerticalModel.getCityToCityDetails(existingRide.id)
+            ]);
+            return success(res, "Intercity booking already created for this request", {
+                ride: existingRide,
+                stops: existingStops,
+                vertical_details: existingVertical,
+                search_timer_seconds: searchTimerSeconds,
+                idempotent_replay: true
+            }, 200);
+        }
+    }
+
+    const [corridor, settings] = await Promise.all([
+        IntercityModel.findMatchingActiveCorridor({
+            originCityId: originCity.id,
+            destinationCityId: destCity.id,
+            vehicleTypeCode: vt.code
+        }),
+        IntercityModel.getSettings()
+    ]);
+
+    const breakdown = calculateIntercityFareBreakdown({
+        corridor,
+        settings,
+        distanceKm: distanceInfo.distance_km,
+        vehicleTypeCode: vt.code,
+        vehicleSeatingCapacity: vt.seating_capacity,
+        rideType,
+        seatsRequested: verticalInput.seats_requested ?? 1
+    });
+
+    const proposedFare =
+        body.passenger_proposed_fare !== undefined &&
+            body.passenger_proposed_fare !== null &&
+            body.passenger_proposed_fare !== ""
+            ? Number(body.passenger_proposed_fare)
+            : breakdown.estimated_fare_total;
+
+    if (!Number.isFinite(proposedFare) || proposedFare <= 0) {
+        return error(res, "Valid passenger proposed fare is required", 400);
+    }
+    if (minAcceptAmount > 0 && proposedFare < minAcceptAmount) {
+        return error(res, `Minimum ride amount is Rs ${minAcceptAmount}`, 400);
+    }
+
+    const stops = Array.isArray(body.stops) ? body.stops : [];
+    for (const stop of stops) {
+        if (!stop || !stop.address || stop.latitude == null || stop.longitude == null) {
+            return error(res, "Each stop must include address, latitude, and longitude", 400);
+        }
+    }
+
+    const order_id = generateOrderId();
+    const start_otp = generateRideOTP();
+    const estimatedDurationMins =
+        body.estimated_duration_mins != null && Number.isFinite(Number(body.estimated_duration_mins))
+            ? parseInt(body.estimated_duration_mins, 10)
+            : Math.max(15, Math.round(distanceInfo.distance_km * 1.1));
+
+    const client = await db.pool.connect();
+    try {
+        await client.query("BEGIN");
+
+        if (idempotencyKey) {
+            const replayRide = await RideModel.findByPassengerIdempotencyKey(req.user.id, idempotencyKey, client);
+            if (replayRide) {
+                await client.query("COMMIT");
+                const [existingStops, existingVertical] = await Promise.all([
+                    StopModel.getStops(replayRide.id),
+                    VerticalModel.getCityToCityDetails(replayRide.id)
+                ]);
+                return success(res, "Intercity booking already created for this request", {
+                    ride: replayRide,
+                    stops: existingStops,
+                    vertical_details: existingVertical,
+                    search_timer_seconds: searchTimerSeconds,
+                    idempotent_replay: true
+                }, 200);
+            }
+        }
+
+        let sharedReservation = null;
+        if (rideType === "shared") {
+            sharedReservation = await IntercityModel.reserveSharedSeatsInTx(client, {
+                originCityId: originCity.id,
+                destinationCityId: destCity.id,
+                travelDate,
+                departureTimeWindow: departureWindow,
+                vehicleTypeCode: vt.code,
+                totalSeats: breakdown.total_seats_capacity,
+                seatsRequested: breakdown.seats_requested
+            });
+        }
+
+        const ride = await RideModel.createRide({
+            order_id,
+            service_type: "city_to_city",
+            passenger_user_id: req.user.id,
+            vehicle_type_code: vt.code,
+            pickup_address: body.pickup_address || originCity.name,
+            pickup_latitude: Number(body.pickup_latitude ?? originCity.latitude),
+            pickup_longitude: Number(body.pickup_longitude ?? originCity.longitude),
+            destination_address: body.destination_address || destCity.name,
+            destination_latitude: Number(body.destination_latitude ?? destCity.latitude),
+            destination_longitude: Number(body.destination_longitude ?? destCity.longitude),
+            estimated_distance_km: distanceInfo.distance_km,
+            estimated_duration_mins: estimatedDurationMins,
+            passenger_proposed_fare: Number(proposedFare.toFixed(2)),
+            ride_start_otp: start_otp,
+            auto_accept_enabled: Boolean(body.auto_accept_enabled),
+            scheduled_pickup_at: scheduledPickupAt,
+            idempotency_key: idempotencyKey
+        }, client);
+
+        const insertedStops = stops.length > 0 ? await StopModel.addStops(ride.id, stops, client) : [];
+
+        const verticalSpecifics = await VerticalModel.saveCityToCityDetails(ride.id, {
+            ride_type: rideType,
+            travel_date: travelDate,
+            departure_time_window: departureWindow,
+            vehicle_class: String(verticalInput.vehicle_class || vt.title || "Economy").slice(0, 30),
+            seats_requested: breakdown.seats_requested,
+            seats_total_available: sharedReservation ? sharedReservation.total_seats : breakdown.total_seats_capacity,
+            price_per_seat: breakdown.price_per_seat,
+            luggage_bags_count: parseInt(verticalInput.luggage_bags_count, 10) || 0,
+            full_ac_requested: verticalInput.full_ac_requested !== false,
+            toll_tax_included: breakdown.toll_included_in_fare,
+            motorway_only: verticalInput.motorway_only !== false,
+            notes_for_driver: verticalInput.notes_for_driver || null,
+            origin_city_id: originCity.id,
+            destination_city_id: destCity.id,
+            corridor_id: corridor ? corridor.id : null,
+            shared_pool_id: sharedReservation ? sharedReservation.pool_id : null,
+            pricing_source: breakdown.pricing_source,
+            estimated_fare_total: breakdown.estimated_fare_total,
+            toll_mode: breakdown.toll_mode,
+            toll_amount: breakdown.toll_amount,
+            toll_included_in_fare: breakdown.toll_included_in_fare,
+            fare_breakdown: breakdown,
+            seats_reserved: sharedReservation ? breakdown.seats_requested : 0,
+            seats_remaining: sharedReservation ? sharedReservation.remaining_seats : 0,
+            seat_reservation_status: sharedReservation ? "reserved" : "none"
+        }, client);
+
+        await client.query("COMMIT");
+
+        return success(res, "Intercity ride requested successfully.", {
+            ride,
+            stops: insertedStops,
+            vertical_details: {
+                ...verticalSpecifics,
+                origin_city_name: originCity.name,
+                destination_city_name: destCity.name
+            },
+            search_timer_seconds: searchTimerSeconds
+        }, 201);
+    } catch (err) {
+        await client.query("ROLLBACK").catch(() => { });
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
 const RideController = {
     // POST /api/v1/rides/request (Creates request across all 5 verticals)
     async createRide(req, res) {
@@ -69,6 +331,17 @@ const RideController = {
                 return error(res, `Invalid service_type. Must be one of: ${validServices.join(", ")}`, 400);
             }
 
+            const { searchTimerSeconds, minAcceptAmount } = await requireRideSettings();
+            if (service_type === "city_to_city") {
+                return await createIntercityBooking({
+                    req,
+                    res,
+                    body: req.body,
+                    searchTimerSeconds,
+                    minAcceptAmount
+                });
+            }
+
             if (!pickup_address || pickup_latitude == null || pickup_longitude == null) {
                 return error(res, "Pickup address and GPS coordinates are required", 400);
             }
@@ -81,7 +354,6 @@ const RideController = {
                 return error(res, "vehicle_type_code is required", 400);
             }
 
-            const { searchTimerSeconds, minAcceptAmount } = await requireRideSettings();
             if (minAcceptAmount > 0 && Number(passenger_proposed_fare) < minAcceptAmount) {
                 return error(res, `Minimum ride amount is Rs ${minAcceptAmount}`, 400);
             }
@@ -332,11 +604,27 @@ const RideController = {
             }
 
             const { vehicle_type_code, service_type, latitude, longitude } = req.query;
+            if (!service_type || service_type === "city_to_city") {
+                await IntercityModel.expireOverdueScheduledRides().catch(() => { });
+            }
+
             let requests = await RideModel.listActiveRequestsForDriver({
                 vehicle_type_code,
                 service_type,
                 searchTimerSeconds
             });
+
+            if (requests.some((r) => r.service_type === "city_to_city")) {
+                const driverVehicle = await identityDb.findDriverActiveVehicle(driverId);
+                const driverVehicleCode = driverVehicle && driverVehicle.vehicle_type_active
+                    ? normalizeVehicleCode(driverVehicle.vehicle_type_code)
+                    : null;
+                requests = requests.filter((rideItem) => {
+                    if (rideItem.service_type !== "city_to_city") return true;
+                    if (!driverVehicleCode) return false;
+                    return normalizeVehicleCode(rideItem.vehicle_type_code) === driverVehicleCode;
+                });
+            }
 
             if (driverSearchRadiusKm > 0) {
                 let driverLat = latitude != null ? Number(latitude) : null;
@@ -350,6 +638,9 @@ const RideController = {
                 }
                 if (Number.isFinite(driverLat) && Number.isFinite(driverLng)) {
                     requests = requests.filter((rideItem) => {
+                        if (rideItem.service_type === "city_to_city" && rideItem.scheduled_pickup_at) {
+                            return true;
+                        }
                         const pLat = Number(rideItem.pickup_latitude);
                         const pLng = Number(rideItem.pickup_longitude);
                         if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) return false;
@@ -358,6 +649,7 @@ const RideController = {
                 }
             }
 
+            requests = requests.map((item) => sanitizeRideForViewer(item, driverId));
             return success(res, "Active incoming requests retrieved", requests);
         } catch (err) {
             return error(res, err.message, err.statusCode || 500);
@@ -513,7 +805,21 @@ const RideController = {
                 offset: parseInt(offset, 10) || 0,
                 status
             });
-            const enrichedHistory = await identityDb.attachDriverSummaries(history);
+            const intercityIds = history
+                .filter((item) => item?.service_type === "city_to_city")
+                .map((item) => item.id);
+            const intercityMap = intercityIds.length
+                ? await VerticalModel.getCityToCityDetailsByRideIds(intercityIds)
+                : {};
+            const sanitizedHistory = history.map((item) => {
+                if (item?.service_type !== "city_to_city") return item;
+                const safeItem = sanitizeRideForViewer(item, req.user.id);
+                return {
+                    ...safeItem,
+                    intercity_details: intercityMap[item.id] || null
+                };
+            });
+            const enrichedHistory = await identityDb.attachDriverSummaries(sanitizedHistory);
 
             return success(res, "Trip history retrieved", enrichedHistory);
         } catch (err) {

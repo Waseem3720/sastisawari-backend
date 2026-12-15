@@ -4,6 +4,7 @@ const { Pool } = require("pg");
 const db = require("../config/db");
 const { adminAuthMiddleware } = require("../middleware/auth.middleware");
 const { success, error } = require("../utils/response");
+const ServiceModel = require("../models/service.model");
 const { randomUUID } = require("crypto");
 
 // Cross-service read-only pools (dashboard aggregation ke liye).
@@ -26,8 +27,8 @@ function auxPool(connectionString, label) {
 const identityDb = auxPool(process.env.IDENTITY_DATABASE_URL, "identityDb");
 const paymentDb = auxPool(process.env.PAYMENT_DATABASE_URL, "paymentDb");
 
-// Dashboard resources jo ride-service ke paas hain.
-const GENERIC = ["services", "offers", "dispatch/users", "rental/packages", "zones/zone", "zones/surge"];
+// Dashboard resources jo ride-service ke paas hain ('services' explicit key-aware CRUD use karta hai).
+const GENERIC = ["offers", "dispatch/users", "rental/packages", "zones/zone", "zones/surge"];
 
 (async () => {
     try {
@@ -82,6 +83,53 @@ async function deleteResource(type, id) {
     );
     return Boolean(res.rows[0]);
 }
+
+router.get("/admin/services", adminAuthMiddleware, async (req, res) => {
+    try {
+        return success(res, "Records retrieved", await ServiceModel.listServices());
+    } catch (err) {
+        return error(res, err.message, err.statusCode || 500);
+    }
+});
+
+router.get("/admin/services/:id", adminAuthMiddleware, async (req, res) => {
+    try {
+        const service = await ServiceModel.getService(req.params.id);
+        if (!service) return error(res, "Service not found", 404);
+        return success(res, "Record retrieved", service);
+    } catch (err) {
+        return error(res, err.message, err.statusCode || 500);
+    }
+});
+
+router.post("/admin/services", adminAuthMiddleware, async (req, res) => {
+    try {
+        const created = await ServiceModel.createService(req.body || {});
+        return success(res, "Record created", created, 201);
+    } catch (err) {
+        return error(res, err.message, err.statusCode || 500);
+    }
+});
+
+router.put("/admin/services/:id", adminAuthMiddleware, async (req, res) => {
+    try {
+        const updated = await ServiceModel.updateService(req.params.id, req.body || {});
+        if (!updated) return error(res, "Record not found", 404);
+        return success(res, "Record updated", updated);
+    } catch (err) {
+        return error(res, err.message, err.statusCode || 500);
+    }
+});
+
+router.delete("/admin/services/:id", adminAuthMiddleware, async (req, res) => {
+    try {
+        const deleted = await ServiceModel.deleteService(req.params.id);
+        if (!deleted) return error(res, "Record not found", 404);
+        return success(res, "Record deleted");
+    } catch (err) {
+        return error(res, err.message, err.statusCode || 500);
+    }
+});
 
 GENERIC.forEach((type) => {
     router.get(`/admin/${type}`, adminAuthMiddleware, async (req, res) => {
@@ -183,6 +231,69 @@ Object.entries(BOOKING_TYPES).forEach(([slug, enumValue]) => {
     router.get(`/admin/bookings/${slug}`, adminAuthMiddleware, async (req, res) => {
         try {
             const limit = parseInt(req.query.limit, 10) || 500;
+            if (slug === "city-to-city") {
+                const result = await db.query(
+                    `SELECT r.*,
+                            c2c.ride_type,
+                            c2c.travel_date,
+                            c2c.departure_time_window,
+                            c2c.seats_requested,
+                            c2c.seats_total_available,
+                            c2c.seats_reserved,
+                            c2c.seats_remaining,
+                            c2c.price_per_seat,
+                            c2c.pricing_source,
+                            c2c.toll_mode,
+                            c2c.toll_amount,
+                            c2c.estimated_fare_total,
+                            oc.name AS origin_city_name,
+                            dc.name AS destination_city_name
+                     FROM rides r
+                     LEFT JOIN city_to_city_details c2c ON c2c.ride_id = r.id
+                     LEFT JOIN intercity_cities oc ON oc.id = c2c.origin_city_id
+                     LEFT JOIN intercity_cities dc ON dc.id = c2c.destination_city_id
+                     WHERE r.service_type = $1
+                     ORDER BY r.created_at DESC
+                     LIMIT $2`,
+                    [enumValue, limit]
+                );
+                const userIds = [];
+                for (const r of result.rows) {
+                    if (r.passenger_user_id) userIds.push(r.passenger_user_id);
+                    if (r.driver_user_id) userIds.push(r.driver_user_id);
+                }
+                const usersById = {};
+                if (userIds.length > 0) {
+                    try {
+                        const uRes = await identityDb.query(
+                            "SELECT id, full_name FROM users WHERE id = ANY($1::uuid[])",
+                            [userIds]
+                        );
+                        for (const u of uRes.rows) {
+                            usersById[String(u.id).toLowerCase()] = u.full_name;
+                        }
+                    } catch { /* fallback cleanly */ }
+                }
+                const data = result.rows.map((row) => ({
+                    ...row,
+                    orderId: row.order_id,
+                    date: row.created_at,
+                    customer: (row.passenger_user_id && usersById[String(row.passenger_user_id).toLowerCase()]) || row.pickup_address,
+                    driver: (row.driver_user_id && usersById[String(row.driver_user_id).toLowerCase()]) || row.driver_user_id || "—",
+                    vehicle: row.vehicle_type_code ? String(row.vehicle_type_code).replace(/\b\w/g, (c) => c.toUpperCase()) : "—",
+                    capacity: row.seats_total_available != null ? `${row.seats_total_available} Seats` : "—",
+                    rideType: row.ride_type ? `City to City ${String(row.ride_type).replace(/\b\w/g, (c) => c.toUpperCase())}` : "—",
+                    total: row.agreed_fare ?? row.passenger_proposed_fare,
+                    rideStatus: String(row.status || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+                    paymentStatus: row.status === "completed" ? "Paid" : "Pending",
+                    serviceType: slug,
+                    pickup: row.origin_city_name || row.pickup_address,
+                    dropoff: row.destination_city_name || row.destination_address,
+                    paymentMethod: "cash"
+                }));
+                return success(res, "Bookings retrieved", data);
+            }
+
             const result = await db.query(
                 "SELECT * FROM rides WHERE service_type = $1 ORDER BY created_at DESC LIMIT $2",
                 [enumValue, limit]

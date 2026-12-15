@@ -1,7 +1,55 @@
 const db = require("../config/db");
 const paymentDb = require("../config/paymentDb");
+const identityDb = require("../config/identityDb");
+const IntercityModel = require("./intercity.model");
 const RideModel = require("./ride.model");
 const { createHttpError, normalizeUuid } = require("../utils/validation");
+
+async function assertIntercityOfferEligibility(client, ride, driverUserId, { expireIfOverdue = false } = {}) {
+    if (!ride || ride.service_type !== "city_to_city") return;
+
+    if (ride.scheduled_pickup_at && new Date(ride.scheduled_pickup_at).getTime() <= Date.now()) {
+        if (expireIfOverdue) {
+            await client.query(
+                `UPDATE rides
+                 SET status = 'cancelled',
+                     cancelled_by = 'system',
+                     cancellation_reason = 'Scheduled departure time expired',
+                     cancelled_at = CURRENT_TIMESTAMP,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $1 AND status = 'placed'`,
+                [ride.id]
+            );
+            await client.query(
+                `UPDATE ride_offers
+                 SET status = 'expired'
+                 WHERE ride_id = $1 AND status = 'pending'`,
+                [ride.id]
+            );
+            await IntercityModel.releaseSharedSeatsForRideInTx(client, ride.id);
+            await client.query("COMMIT");
+        }
+        const err = createHttpError("Scheduled Intercity departure time has passed and is no longer accepting offers", 409);
+        if (expireIfOverdue) err._alreadyCommitted = true;
+        throw err;
+    }
+
+    if (!driverUserId) return;
+
+    const driverVehicle = await identityDb.findDriverActiveVehicle(driverUserId);
+    if (!driverVehicle || !driverVehicle.vehicle_type_active) {
+        throw createHttpError("Driver must have an active registered vehicle to bid on Intercity rides", 403);
+    }
+
+    const requestedCode = String(ride.vehicle_type_code || "").trim().toLowerCase();
+    const driverCode = String(driverVehicle.vehicle_type_code || "").trim().toLowerCase();
+    if (requestedCode && driverCode !== requestedCode) {
+        throw createHttpError(
+            `Registered vehicle (${driverCode}) does not match requested Intercity vehicle (${requestedCode})`,
+            403
+        );
+    }
+}
 
 async function assertDriverBookingQuotaWithinTx(client, driverUserId) {
     await client.query(
@@ -43,6 +91,8 @@ const OfferModel = {
             if (ride.status !== "placed") {
                 throw createHttpError("Ride is no longer accepting offers", 409);
             }
+
+            await assertIntercityOfferEligibility(client, ride, normalizedDriverId, { expireIfOverdue: true });
 
             if (ride.zone_id) {
                 const zoneFareRes = await client.query(
@@ -122,7 +172,9 @@ const OfferModel = {
                 ride: updatedRide
             };
         } catch (err) {
-            await client.query("ROLLBACK");
+            if (!err._alreadyCommitted) {
+                await client.query("ROLLBACK");
+            }
             throw err;
         } finally {
             client.release();
@@ -172,6 +224,8 @@ const OfferModel = {
                 throw createHttpError("Ride is no longer accepting offers", 409);
             }
 
+            await assertIntercityOfferEligibility(client, ride, null, { expireIfOverdue: true });
+
             const offerRes = await client.query("SELECT * FROM ride_offers WHERE id = $1 FOR UPDATE", [normalizedOfferId]);
             const offer = offerRes.rows[0];
 
@@ -189,6 +243,7 @@ const OfferModel = {
             }
 
             const offerDriverId = normalizeUuid(offer.driver_user_id);
+            await assertIntercityOfferEligibility(client, ride, offerDriverId);
             await assertDriverBookingQuotaWithinTx(client, offerDriverId);
 
             // 1. Atomically mark chosen offer accepted
@@ -229,7 +284,9 @@ const OfferModel = {
                 accepted_offer: acceptedOfferRes.rows[0]
             };
         } catch (err) {
-            await client.query("ROLLBACK");
+            if (!err._alreadyCommitted) {
+                await client.query("ROLLBACK");
+            }
             throw err;
         } finally {
             client.release();
@@ -278,7 +335,9 @@ const OfferModel = {
                 offer: updatedRes.rows[0]
             };
         } catch (err) {
-            await client.query("ROLLBACK");
+            if (!err._alreadyCommitted) {
+                await client.query("ROLLBACK");
+            }
             throw err;
         } finally {
             client.release();
@@ -324,7 +383,9 @@ const OfferModel = {
                 offer: updatedRes.rows[0]
             };
         } catch (err) {
-            await client.query("ROLLBACK");
+            if (!err._alreadyCommitted) {
+                await client.query("ROLLBACK");
+            }
             throw err;
         } finally {
             client.release();

@@ -1,13 +1,13 @@
 const db = require("../config/db");
 
 const StopModel = {
-    async addStops(rideId, stops = []) {
+    async addStops(rideId, stops = [], client = db) {
         if (!stops || stops.length === 0) return [];
 
         const inserted = [];
         for (let i = 0; i < stops.length; i++) {
             const stop = stops[i];
-            const res = await db.query(
+            const res = await client.query(
                 `INSERT INTO ride_stops (ride_id, stop_order, address, latitude, longitude)
                  VALUES ($1, $2, $3, $4, $5)
                  RETURNING *`,

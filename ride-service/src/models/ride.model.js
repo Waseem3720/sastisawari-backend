@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const paymentDb = require("../config/paymentDb");
+const IntercityModel = require("./intercity.model");
 const { normalizeUuid } = require("../utils/validation");
 
 const RideModel = {
@@ -20,18 +21,20 @@ const RideModel = {
         surge_multiplier = 1.00,
         ride_start_otp,
         auto_accept_enabled = false,
-        zone_id = null
-    }) {
-        const res = await db.query(
+        zone_id = null,
+        scheduled_pickup_at = null,
+        idempotency_key = null
+    }, client = db) {
+        const res = await client.query(
             `INSERT INTO rides (
                 order_id, service_type, passenger_user_id, vehicle_type_code,
                 pickup_address, pickup_latitude, pickup_longitude,
                 destination_address, destination_latitude, destination_longitude,
                 estimated_distance_km, estimated_duration_mins,
                 passenger_proposed_fare, surge_multiplier, ride_start_otp,
-                auto_accept_enabled, zone_id, status
+                auto_accept_enabled, zone_id, scheduled_pickup_at, idempotency_key, status
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'placed'
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'placed'
             ) RETURNING *`,
             [
                 order_id, service_type, passenger_user_id, vehicle_type_code,
@@ -39,10 +42,19 @@ const RideModel = {
                 destination_address, destination_latitude, destination_longitude,
                 estimated_distance_km, estimated_duration_mins,
                 passenger_proposed_fare, surge_multiplier, ride_start_otp,
-                auto_accept_enabled, zone_id
+                auto_accept_enabled, zone_id, scheduled_pickup_at, idempotency_key
             ]
         );
         return res.rows[0];
+    },
+
+    async findByPassengerIdempotencyKey(passengerUserId, idempotencyKey, client = db) {
+        if (!passengerUserId || !idempotencyKey) return null;
+        const res = await client.query(
+            "SELECT * FROM rides WHERE passenger_user_id = $1 AND idempotency_key = $2 LIMIT 1",
+            [normalizeUuid(passengerUserId), String(idempotencyKey).trim()]
+        );
+        return res.rows[0] || null;
     },
 
     async findById(id) {
@@ -191,13 +203,17 @@ const RideModel = {
             await client.query("BEGIN");
 
             const lockRes = await client.query(
-                "SELECT id, status FROM rides WHERE id = $1 FOR UPDATE",
+                "SELECT id, status, service_type FROM rides WHERE id = $1 FOR UPDATE",
                 [rideId]
             );
             const current = lockRes.rows[0];
             if (!current || !["placed", "accepted", "arrived"].includes(current.status)) {
                 await client.query("ROLLBACK");
                 return null;
+            }
+
+            if (current.service_type === "city_to_city") {
+                await IntercityModel.releaseSharedSeatsForRideInTx(client, rideId);
             }
 
             const res = await client.query(
@@ -250,11 +266,49 @@ const RideModel = {
                    r.destination_address, r.destination_latitude, r.destination_longitude,
                    r.estimated_distance_km, r.estimated_duration_mins,
                    r.passenger_proposed_fare, r.agreed_fare, r.surge_multiplier,
-                   r.status, r.auto_accept_enabled, r.zone_id, r.created_at, r.updated_at,
-                   (SELECT COUNT(*) FROM ride_offers ro WHERE ro.ride_id = r.id) as offers_count
+                   r.status, r.auto_accept_enabled, r.zone_id, r.scheduled_pickup_at,
+                   r.created_at, r.updated_at,
+                   (SELECT COUNT(*) FROM ride_offers ro WHERE ro.ride_id = r.id) as offers_count,
+                   CASE WHEN r.service_type = 'city_to_city' AND c2c.ride_id IS NOT NULL THEN
+                       jsonb_build_object(
+                           'ride_type', c2c.ride_type,
+                           'travel_date', c2c.travel_date,
+                           'departure_time_window', c2c.departure_time_window,
+                           'vehicle_class', c2c.vehicle_class,
+                           'seats_requested', c2c.seats_requested,
+                           'seats_total_available', c2c.seats_total_available,
+                           'seats_reserved', c2c.seats_reserved,
+                           'seats_remaining', c2c.seats_remaining,
+                           'seat_reservation_status', c2c.seat_reservation_status,
+                           'price_per_seat', c2c.price_per_seat,
+                           'luggage_bags_count', c2c.luggage_bags_count,
+                           'full_ac_requested', c2c.full_ac_requested,
+                           'toll_tax_included', c2c.toll_tax_included,
+                           'motorway_only', c2c.motorway_only,
+                           'notes_for_driver', c2c.notes_for_driver,
+                           'origin_city_id', c2c.origin_city_id,
+                           'origin_city_name', oc.name,
+                           'destination_city_id', c2c.destination_city_id,
+                           'destination_city_name', dc.name,
+                           'corridor_id', c2c.corridor_id,
+                           'pricing_source', c2c.pricing_source,
+                           'estimated_fare_total', c2c.estimated_fare_total,
+                           'toll_mode', c2c.toll_mode,
+                           'toll_amount', c2c.toll_amount,
+                           'toll_included_in_fare', c2c.toll_included_in_fare,
+                           'fare_breakdown', c2c.fare_breakdown,
+                           'scheduled_pickup_at', r.scheduled_pickup_at
+                       )
+                   ELSE NULL END AS intercity_details
             FROM rides r
+            LEFT JOIN city_to_city_details c2c ON c2c.ride_id = r.id AND r.service_type = 'city_to_city'
+            LEFT JOIN intercity_cities oc ON oc.id = c2c.origin_city_id
+            LEFT JOIN intercity_cities dc ON dc.id = c2c.destination_city_id
             WHERE r.status = 'placed'
-              AND r.created_at > (CURRENT_TIMESTAMP - ($1 * INTERVAL '1 second'))
+              AND (
+                  (r.scheduled_pickup_at IS NULL AND r.created_at > (CURRENT_TIMESTAMP - ($1 * INTERVAL '1 second')))
+                  OR (r.scheduled_pickup_at IS NOT NULL AND r.scheduled_pickup_at > CURRENT_TIMESTAMP)
+              )
         `;
         const params = [searchTimerSeconds];
 

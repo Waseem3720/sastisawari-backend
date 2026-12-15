@@ -212,6 +212,61 @@ async function findUsersContactsByIds(userIds) {
     }
 }
 
+async function findVehicleTypeByCode(code) {
+    if (!identityPool) {
+        const err = new Error("IDENTITY_DATABASE_URL is not configured; cannot validate vehicle type");
+        err.statusCode = 503;
+        throw err;
+    }
+    const cleanCode = String(code || "").trim().toLowerCase();
+    if (!cleanCode) return null;
+    try {
+        const res = await identityPool.query(
+            `SELECT id, code, title, seating_capacity, luggage_capacity_bags, max_weight_kg, is_active
+             FROM vehicle_types
+             WHERE LOWER(TRIM(code)) = $1
+             LIMIT 1`,
+            [cleanCode]
+        );
+        return res.rows[0] || null;
+    } catch (err) {
+        const wrapped = new Error(`Unable to verify vehicle type from Identity DB: ${err.message}`);
+        wrapped.statusCode = 503;
+        throw wrapped;
+    }
+}
+
+async function findDriverActiveVehicle(userId) {
+    if (!identityPool) {
+        const err = new Error("IDENTITY_DATABASE_URL is not configured; cannot verify driver vehicle");
+        err.statusCode = 503;
+        throw err;
+    }
+    if (!isValidUuid(userId)) return null;
+    try {
+        const res = await identityPool.query(
+            `SELECT dv.id,
+                    dv.vehicle_type_id,
+                    vt.code AS vehicle_type_code,
+                    vt.title AS vehicle_type_title,
+                    vt.seating_capacity,
+                    vt.is_active AS vehicle_type_active
+             FROM driver_profiles dp
+             JOIN driver_vehicles dv ON dv.driver_profile_id = dp.id AND dv.is_active_vehicle = TRUE
+             JOIN vehicle_types vt ON vt.id = dv.vehicle_type_id
+             WHERE dp.user_id = $1
+             ORDER BY dv.updated_at DESC NULLS LAST
+             LIMIT 1`,
+            [normalizeUuid(userId)]
+        );
+        return res.rows[0] || null;
+    } catch (err) {
+        const wrapped = new Error(`Unable to verify driver active vehicle from Identity DB: ${err.message}`);
+        wrapped.statusCode = 503;
+        throw wrapped;
+    }
+}
+
 module.exports = {
     pool: identityPool,
     query: (text, params) => identityPool.query(text, params),
@@ -219,5 +274,7 @@ module.exports = {
     findDriversSummaryByUserIds,
     getDriverSummary,
     attachDriverSummaries,
-    findUsersContactsByIds
+    findUsersContactsByIds,
+    findVehicleTypeByCode,
+    findDriverActiveVehicle
 };

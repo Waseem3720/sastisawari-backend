@@ -14,28 +14,97 @@ const VerticalModel = {
         full_ac_requested = true,
         toll_tax_included = true,
         motorway_only = true,
-        notes_for_driver = null
-    }) {
-        const res = await db.query(
+        notes_for_driver = null,
+        origin_city_id = null,
+        destination_city_id = null,
+        corridor_id = null,
+        shared_pool_id = null,
+        pricing_source = null,
+        estimated_fare_total = null,
+        toll_mode = null,
+        toll_amount = 0,
+        toll_included_in_fare = true,
+        fare_breakdown = null,
+        seats_reserved = 0,
+        seats_remaining = null,
+        seat_reservation_status = "none"
+    }, client = db) {
+        const res = await client.query(
             `INSERT INTO city_to_city_details (
                 ride_id, ride_type, travel_date, departure_time_window, vehicle_class,
                 seats_requested, seats_total_available, price_per_seat, luggage_bags_count,
-                full_ac_requested, toll_tax_included, motorway_only, notes_for_driver
+                full_ac_requested, toll_tax_included, motorway_only, notes_for_driver,
+                origin_city_id, destination_city_id, corridor_id, shared_pool_id,
+                pricing_source, estimated_fare_total, toll_mode, toll_amount,
+                toll_included_in_fare, fare_breakdown, seats_reserved, seats_remaining,
+                seat_reservation_status
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                $14, $15, $16, $17, $18, $19, $20, $21, $22, $23::jsonb, $24, $25, $26
             ) RETURNING *`,
             [
-                rideId, ride_type, travel_date, departure_time_window, vehicle_class,
-                seats_requested, seats_total_available, price_per_seat, luggage_bags_count,
-                full_ac_requested, toll_tax_included, motorway_only, notes_for_driver
+                rideId,
+                ride_type,
+                travel_date,
+                departure_time_window,
+                vehicle_class,
+                seats_requested,
+                seats_total_available,
+                price_per_seat,
+                luggage_bags_count,
+                full_ac_requested,
+                toll_tax_included,
+                motorway_only,
+                notes_for_driver,
+                origin_city_id,
+                destination_city_id,
+                corridor_id,
+                shared_pool_id,
+                pricing_source,
+                estimated_fare_total,
+                toll_mode,
+                toll_amount,
+                toll_included_in_fare,
+                fare_breakdown ? JSON.stringify(fare_breakdown) : null,
+                seats_reserved,
+                seats_remaining,
+                seat_reservation_status
             ]
         );
         return res.rows[0];
     },
 
     async getCityToCityDetails(rideId) {
-        const res = await db.query("SELECT * FROM city_to_city_details WHERE ride_id = $1", [rideId]);
+        const res = await db.query(
+            `SELECT c2c.*,
+                    oc.name AS origin_city_name,
+                    dc.name AS destination_city_name
+             FROM city_to_city_details c2c
+             LEFT JOIN intercity_cities oc ON oc.id = c2c.origin_city_id
+             LEFT JOIN intercity_cities dc ON dc.id = c2c.destination_city_id
+             WHERE c2c.ride_id = $1`,
+            [rideId]
+        );
         return res.rows[0] || null;
+    },
+
+    async getCityToCityDetailsByRideIds(rideIds = []) {
+        if (!Array.isArray(rideIds) || rideIds.length === 0) return {};
+        const res = await db.query(
+            `SELECT c2c.*,
+                    oc.name AS origin_city_name,
+                    dc.name AS destination_city_name
+             FROM city_to_city_details c2c
+             LEFT JOIN intercity_cities oc ON oc.id = c2c.origin_city_id
+             LEFT JOIN intercity_cities dc ON dc.id = c2c.destination_city_id
+             WHERE c2c.ride_id = ANY($1::uuid[])`,
+            [rideIds]
+        );
+        const map = {};
+        for (const row of res.rows) {
+            map[row.ride_id] = row;
+        }
+        return map;
     },
 
     // 2. Hourly Rentals
