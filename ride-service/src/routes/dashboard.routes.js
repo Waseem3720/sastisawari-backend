@@ -6,6 +6,9 @@ const { adminAuthMiddleware } = require("../middleware/auth.middleware");
 const { success, error } = require("../utils/response");
 const ServiceModel = require("../models/service.model");
 const { randomUUID } = require("crypto");
+const { attachDriverSummaries, findUsersContactsByIds } = require("../config/identityDb");
+const { fetchDriverLocation } = require("../utils/notificationBridge");
+const { normalizeUuid } = require("../utils/validation");
 
 // Cross-service read-only pools (dashboard aggregation ke liye).
 if (!process.env.IDENTITY_DATABASE_URL || !process.env.PAYMENT_DATABASE_URL) {
@@ -202,24 +205,143 @@ router.get("/admin/dashboard/stats", adminAuthMiddleware, async (req, res) => {
     }
 });
 
+// GET /api/v1/admin/dashboard/monthly-earnings
+router.get("/admin/dashboard/monthly-earnings", adminAuthMiddleware, async (req, res) => {
+    try {
+        const result = await db.query(
+            `SELECT to_char(date_trunc('month', completed_at), 'Mon YY') AS month,
+                    coalesce(sum(agreed_fare), 0) AS value
+             FROM rides
+             WHERE status = 'completed' AND completed_at IS NOT NULL
+             GROUP BY date_trunc('month', completed_at)
+             ORDER BY date_trunc('month', completed_at) ASC`
+        );
+        return success(res, "Monthly earnings retrieved", result.rows.map((row) => ({
+            month: row.month,
+            value: Number(row.value)
+        })));
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// GET /api/v1/admin/dashboard/ongoing-rides — active rides for the dashboard Live Ride Map
+router.get("/admin/dashboard/ongoing-rides", adminAuthMiddleware, async (req, res) => {
+    try {
+        const rides = (await db.query(
+            `SELECT id, order_id, service_type, status, driver_user_id, passenger_user_id,
+                    pickup_address, pickup_latitude, pickup_longitude,
+                    destination_address, destination_latitude, destination_longitude,
+                    agreed_fare, passenger_proposed_fare, created_at, started_at
+             FROM rides
+             WHERE status IN ('accepted', 'arrived', 'ongoing')
+             ORDER BY created_at DESC
+             LIMIT 100`
+        )).rows;
+
+        const enriched = await attachDriverSummaries(rides);
+
+        const passengerIds = [...new Set(
+            rides.map((ride) => (ride.passenger_user_id ? normalizeUuid(ride.passenger_user_id) : "")).filter(Boolean)
+        )];
+        const passengers = await findUsersContactsByIds(passengerIds);
+
+        const driverIds = [...new Set(
+            rides.map((ride) => (ride.driver_user_id ? normalizeUuid(ride.driver_user_id) : "")).filter(Boolean)
+        )];
+        const locations = Object.fromEntries(
+            await Promise.all(driverIds.map(async (id) => [id, await fetchDriverLocation(id)]))
+        );
+
+        const data = enriched.map((ride) => {
+            const driverId = ride.driver_user_id ? normalizeUuid(ride.driver_user_id) : "";
+            const passengerId = ride.passenger_user_id ? normalizeUuid(ride.passenger_user_id) : "";
+            const location = driverId ? locations[driverId] : null;
+            const passenger = passengerId ? passengers[passengerId] : null;
+
+            return {
+                id: ride.id,
+                order_id: ride.order_id,
+                service_type: ride.service_type,
+                status: ride.status,
+                pickup: {
+                    address: ride.pickup_address,
+                    latitude: ride.pickup_latitude != null ? Number(ride.pickup_latitude) : null,
+                    longitude: ride.pickup_longitude != null ? Number(ride.pickup_longitude) : null
+                },
+                dropoff: {
+                    address: ride.destination_address,
+                    latitude: ride.destination_latitude != null ? Number(ride.destination_latitude) : null,
+                    longitude: ride.destination_longitude != null ? Number(ride.destination_longitude) : null
+                },
+                fare: ride.agreed_fare != null ? Number(ride.agreed_fare) : Number(ride.passenger_proposed_fare || 0),
+                created_at: ride.created_at,
+                started_at: ride.started_at,
+                driver: ride.driver ? {
+                    id: ride.driver.id,
+                    full_name: ride.driver.full_name,
+                    avatar_url: ride.driver.avatar_url,
+                    rating_avg: ride.driver.rating_avg
+                } : null,
+                vehicle: ride.vehicle ? {
+                    brand_name: ride.vehicle.brand_name,
+                    model_name: ride.vehicle.model_name,
+                    license_plate: ride.vehicle.license_plate,
+                    vehicle_type_title: ride.vehicle.vehicle_type_title
+                } : null,
+                passenger: passenger ? {
+                    id: passenger.id,
+                    full_name: passenger.full_name
+                } : null,
+                location: location ? {
+                    latitude: location.latitude != null ? Number(location.latitude) : null,
+                    longitude: location.longitude != null ? Number(location.longitude) : null,
+                    last_ping_at: location.last_ping_at || null
+                } : null
+            };
+        });
+
+        return success(res, "Ongoing rides retrieved", data);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
 // GET /api/v1/admin/dashboard/ride-types
 router.get("/admin/dashboard/ride-types", adminAuthMiddleware, async (req, res) => {
     try {
         const rows = (await db.query(
-            `SELECT service_type, coalesce(sum(agreed_fare), 0) AS total, count(*)::int AS rides
-             FROM rides WHERE status = 'completed' GROUP BY service_type`
+            `SELECT service_type,
+                    count(*)::int AS rides,
+                    count(*) FILTER (WHERE status = 'completed')::int AS completed,
+                    coalesce(sum(agreed_fare) FILTER (WHERE status = 'completed'), 0) AS total
+             FROM rides GROUP BY service_type`
         )).rows;
-        const grand = rows.reduce((sum, row) => sum + Number(row.total), 0) || 1;
-        const tones = { cab: "blue", city_to_city: "violet", rental: "green", parcel: "amber", freight: "red" };
 
-        return success(res, "Ride type earnings retrieved", rows.map((row) => ({
-            id: row.service_type,
-            label: String(row.service_type).replace(/_/g, " "),
-            value: `Rs ${Number(row.total).toLocaleString()}`,
-            rides: row.rides,
-            tone: tones[row.service_type] || "blue",
-            percent: Math.round((Number(row.total) * 100) / grand)
-        })));
+        const types = [
+            { type: "cab", id: "cab", label: "Cab", tone: "blue" },
+            { type: "city_to_city", id: "city-to-city", label: "City to City", tone: "violet" },
+            { type: "rental", id: "rental", label: "Rental", tone: "green" },
+            { type: "parcel", id: "parcel", label: "Parcel", tone: "amber" },
+            { type: "freight", id: "freight", label: "Freight", tone: "red" }
+        ];
+        const grand = rows.reduce((sum, row) => sum + Number(row.total), 0) || 1;
+        const byType = new Map(rows.map((row) => [row.service_type, row]));
+
+        return success(res, "Ride type earnings retrieved", types.map(({ type, id, label, tone }) => {
+            const row = byType.get(type);
+            const total = Number(row?.total || 0);
+            return {
+                id,
+                service_type: type,
+                label,
+                value: `Rs ${total.toLocaleString()}`,
+                rides: Number(row?.rides || 0),
+                completed: Number(row?.completed || 0),
+                tone,
+                percent: Math.round((total * 100) / grand)
+            };
+        }));
     } catch (err) {
         return error(res, err.message, 500);
     }

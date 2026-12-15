@@ -8,12 +8,14 @@ const paymentDb = require("./config/paymentDb");
 const rideRoutes = require("./routes/ride.routes");
 const offerRoutes = require("./routes/offer.routes");
 const supportRoutes = require("./routes/support.routes");
+const cabRoutes = require("./routes/cab.routes");
 const intercityRoutes = require("./routes/intercity.routes");
 const adminRoutes = require("./routes/admin.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
 const internalRoutes = require("./routes/internal.routes");
 const errorHandler = require("./middleware/error.middleware");
 const SettlementModel = require("./models/settlement.model");
+const CabModel = require("./models/cab.model");
 const IntercityModel = require("./models/intercity.model");
 const ServiceModel = require("./models/service.model");
 const settlementWorker = require("./workers/settlementWorker");
@@ -56,6 +58,7 @@ app.use("/", internalRoutes);
 app.use(API_PREFIX, rideRoutes);
 app.use(API_PREFIX, offerRoutes);
 app.use(API_PREFIX, supportRoutes);
+app.use(API_PREFIX, cabRoutes);
 app.use(API_PREFIX, intercityRoutes);
 app.use(API_PREFIX, adminRoutes);
 app.use(API_PREFIX, dashboardRoutes);
@@ -66,6 +69,7 @@ app.use(errorHandler);
 const server = app.listen(PORT, () => {
     console.log(`Ride Service running on port ${PORT}`);
     SettlementModel.ensureTable()
+        .then(() => CabModel.ensureTables())
         .then(() => IntercityModel.ensureTables())
         .then(() => ServiceModel.ensureDefaultServices())
         .then(() => settlementWorker.start())

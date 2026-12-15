@@ -99,6 +99,8 @@ CREATE TABLE IF NOT EXISTS rides (
     completed_at TIMESTAMP WITH TIME ZONE,
     scheduled_pickup_at TIMESTAMP WITH TIME ZONE,
     idempotency_key VARCHAR(120),
+    payment_method VARCHAR(30) DEFAULT 'cash',
+    payment_status VARCHAR(30) DEFAULT 'pending',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
@@ -369,6 +371,7 @@ CREATE TABLE IF NOT EXISTS zone_fare_configs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     zone_id UUID NOT NULL REFERENCES operational_zones(id) ON DELETE CASCADE,
     vehicle_type_code VARCHAR(30) NOT NULL,
+    base_fare NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
     min_distance_km NUMERIC(6, 2) NOT NULL,
     min_fare NUMERIC(10, 2) NOT NULL,
     per_km_rate NUMERIC(10, 2) NOT NULL,
@@ -376,6 +379,34 @@ CREATE TABLE IF NOT EXISTS zone_fare_configs (
     in_transit_per_min_charge NUMERIC(10, 2) DEFAULT 0.00,
     night_surcharge_flat NUMERIC(10, 2) DEFAULT 0.00,
     CONSTRAINT uq_zone_vehicle_fare UNIQUE (zone_id, vehicle_type_code)
+);
+
+CREATE TABLE IF NOT EXISTS cab_vehicle_fares (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    vehicle_type_code VARCHAR(30) UNIQUE NOT NULL,
+    base_fare NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (base_fare >= 0),
+    min_distance_km NUMERIC(8, 2) NOT NULL DEFAULT 2.00 CHECK (min_distance_km >= 0),
+    min_fare NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (min_fare >= 0),
+    per_km_rate NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (per_km_rate >= 0),
+    per_minute_rate NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (per_minute_rate >= 0),
+    waiting_charge_per_min NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (waiting_charge_per_min >= 0),
+    night_surcharge_flat NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (night_surcharge_flat >= 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS cab_booking_details (
+    ride_id UUID PRIMARY KEY REFERENCES rides(id) ON DELETE CASCADE,
+    zone_id UUID REFERENCES operational_zones(id) ON DELETE SET NULL,
+    zone_name VARCHAR(100),
+    pricing_source VARCHAR(30) NOT NULL DEFAULT 'vehicle_default',
+    recommended_fare NUMERIC(10, 2),
+    min_allowed_fare NUMERIC(10, 2),
+    surge_multiplier NUMERIC(4, 2) NOT NULL DEFAULT 1.00,
+    night_surcharge_applied NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    fare_breakdown JSONB,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
 -- =====================================================================
@@ -396,6 +427,9 @@ CREATE TABLE IF NOT EXISTS surge_pricing_rules (
     weather_storm_enabled BOOLEAN DEFAULT TRUE,
     weather_surcharge_percent NUMERIC(5, 2) DEFAULT 20.00,
     weather_max_cap_percent NUMERIC(5, 2) DEFAULT 50.00,
+    night_surcharge_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    night_start_hour INT NOT NULL DEFAULT 22,
+    night_end_hour INT NOT NULL DEFAULT 5,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 

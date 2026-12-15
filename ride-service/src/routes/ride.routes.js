@@ -10,7 +10,7 @@ const {
 } = require("../middleware/auth.middleware");
 
 // Passenger & Driver Core Booking Endpoints
-router.post("/rides/request", authMiddleware, RideController.createRide);
+router.post("/rides/request", authMiddleware, requirePassenger, RideController.createRide);
 router.get("/rides/history", authMiddleware, RideController.getUserRides);
 router.get("/rides/driver/requests", authMiddleware, requireVerifiedDriver, RideController.getNearbyRequests);
 router.get("/rides/:id", authMiddleware, RideController.getRideDetails);

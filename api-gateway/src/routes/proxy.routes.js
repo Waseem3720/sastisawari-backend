@@ -39,8 +39,10 @@ function setupProxies(app) {
 
     // 2. Ride Service (Port 5002)
     app.use("/api/v1/rides", createProxyMiddleware(proxyOptions(config.services.ride)));
+    app.use("/api/v1/cab", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/intercity", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/support", createProxyMiddleware(proxyOptions(config.services.ride)));
+    app.use("/api/v1/admin/cab", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/admin/intercity", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/admin/bookings", createProxyMiddleware(proxyOptions(config.services.ride)));
     app.use("/api/v1/admin/settlements", createProxyMiddleware(proxyOptions(config.services.ride)));
