@@ -17,7 +17,7 @@ const ALLOWED_DOCUMENT_TYPES = [
     "profile_photo"
 ];
 
-const UPLOAD_KINDS = ["avatar", "kyc"];
+const UPLOAD_KINDS = ["avatar", "kyc", "parcel_pod", "freight_cargo", "freight_pod"];
 const ADMIN_UPLOAD_KINDS = ["onboarding"];
 
 const PDF_MIME_TYPE = "application/pdf";
@@ -80,7 +80,9 @@ function detectFileType(buffer) {
 }
 
 function allowedMimeTypesFor({ kind, documentType }) {
-    if (kind === "avatar" || kind === "onboarding") return [...IMAGE_MIME_TYPES];
+    if (["avatar", "onboarding", "parcel_pod", "freight_cargo", "freight_pod"].includes(kind)) {
+        return [...IMAGE_MIME_TYPES];
+    }
     if (kind === "kyc" && PDF_ALLOWED_DOCUMENT_TYPES.includes(documentType)) {
         return [...IMAGE_MIME_TYPES, PDF_MIME_TYPE];
     }

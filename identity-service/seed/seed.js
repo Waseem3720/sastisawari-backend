@@ -29,6 +29,7 @@ const ROLE_MODULES = [
     "Cab Booking History",
     "Inter City Ride History",
     "Parcel Ride History",
+    "Freight Ride History",
     "Rental Ride History",
     "Rental Packages",
     "Zone",

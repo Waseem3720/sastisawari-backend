@@ -133,11 +133,18 @@ function uploadBuffer(buffer, { folder, resourceType = "image", format = null } 
  * Folder convention:
  *   avatars    -> sastisawari/avatars/<userId>
  *   kyc        -> sastisawari/kyc/<userId>
+ *   parcel_pod -> sastisawari/parcel_pod/<userId>
  *   onboarding -> sastisawari/onboarding
  */
 function buildFolder(kind, userId) {
     if (kind === "onboarding") {
         return "sastisawari/onboarding";
+    }
+    if (kind === "parcel_pod") {
+        return `sastisawari/parcel_pod/${userId}`;
+    }
+    if (kind === "freight_cargo" || kind === "freight_pod") {
+        return `sastisawari/${kind}/${userId}`;
     }
     const scope = kind === "kyc" ? "kyc" : "avatars";
     return `sastisawari/${scope}/${userId}`;

@@ -9,7 +9,6 @@ router.get("/admin/bookings/detail/:orderId", adminAuthMiddleware, AdminRideCont
 router.post("/admin/bookings/:id/override-status", adminAuthMiddleware, AdminRideController.overrideStatus);
 
 // Master Catalogs & Zones
-router.get("/admin/rental-packages", adminAuthMiddleware, AdminRideController.getRentalPackages);
 router.get("/admin/zones", adminAuthMiddleware, AdminRideController.getZones);
 
 // Support Desk & Dispute Tickets

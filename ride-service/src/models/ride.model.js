@@ -303,11 +303,101 @@ const RideModel = {
                            'fare_breakdown', c2c.fare_breakdown,
                            'scheduled_pickup_at', r.scheduled_pickup_at
                        )
-                   ELSE NULL END AS intercity_details
+                   ELSE NULL END AS intercity_details,
+                   CASE WHEN r.service_type = 'parcel' AND pbd.ride_id IS NOT NULL THEN
+                       jsonb_build_object(
+                           'sender_name', pbd.sender_name,
+                           'sender_phone_masked', pbd.sender_phone_masked,
+                           'receiver_name', pbd.receiver_name,
+                           'receiver_phone_masked', pbd.receiver_phone_masked,
+                           'delivery_mode', pbd.delivery_mode,
+                           'weight_tier', pbd.weight_tier,
+                           'weight_kg', pbd.weight_kg,
+                           'dimensions_cm', pbd.dimensions_cm,
+                           'item_category', pbd.item_category,
+                           'parcel_description', pbd.parcel_description,
+                           'is_fragile', pbd.is_fragile,
+                           'declared_value', pbd.declared_value,
+                           'insurance_requested', pbd.insurance_requested,
+                           'delivery_instructions', pbd.delivery_instructions,
+                           'receiver_pays', pbd.receiver_pays,
+                           'payment_responsibility', pbd.payment_responsibility,
+                           'cod_amount', pbd.cod_amount,
+                           'delivery_status', pbd.delivery_status,
+                           'zone_id', pbd.zone_id,
+                           'zone_name', pbd.zone_name,
+                           'pricing_source', pbd.pricing_source,
+                           'recommended_fare', pbd.recommended_fare,
+                           'min_allowed_fare', pbd.min_allowed_fare,
+                           'pickup_otp_required', pbd.pickup_otp_required,
+                           'delivery_otp_required', pbd.delivery_otp_required,
+                           'pod_required', pbd.pod_required,
+                           'max_delivery_attempts', pbd.max_delivery_attempts,
+                           'delivery_attempt_count', pbd.delivery_attempt_count
+                       )
+                   ELSE NULL END AS parcel_details,
+                   CASE WHEN r.service_type = 'rental' AND rbd.ride_id IS NOT NULL THEN
+                       jsonb_build_object(
+                           'package_id', rbd.package_id,
+                           'package_title', COALESCE(rbd.package_title, rp.title),
+                           'with_driver', rbd.with_driver,
+                           'booked_hours', rbd.booked_hours,
+                           'included_hours', COALESCE(rbd.included_hours, rp.included_hours),
+                           'included_distance_km', COALESCE(rbd.included_distance_km, rp.included_distance_km),
+                           'base_fare', COALESCE(rbd.base_fare, rp.base_fare),
+                           'extra_km_fare', COALESCE(rbd.extra_km_fare, rp.extra_km_fare),
+                           'extra_hour_fare', COALESCE(rbd.extra_hour_fare, rp.extra_hour_fare),
+                           'recommended_fare', rbd.recommended_fare,
+                           'min_allowed_fare', rbd.min_allowed_fare,
+                           'scheduled_pickup_at', r.scheduled_pickup_at
+                       )
+                   ELSE NULL END AS rental_details,
+                   CASE WHEN r.service_type = 'freight' AND fbd.ride_id IS NOT NULL THEN
+                       jsonb_build_object(
+                           'vehicle_category', fbd.vehicle_category,
+                           'vehicle_base_charge', fbd.vehicle_base_charge,
+                           'loaders_count', fbd.loaders_count,
+                           'loaders_charge', fbd.loaders_charge,
+                           'cargo_description', fbd.cargo_description,
+                           'cargo_type', fbd.cargo_type,
+                           'cargo_photo_url', fbd.cargo_photo_url,
+                           'pickup_urgency', fbd.pickup_urgency,
+                           'closed_body_required', fbd.closed_body_required,
+                           'passenger_assist_ride', fbd.passenger_assist_ride,
+                           'weight_kg', fbd.weight_kg,
+                           'dimensions_cm', fbd.dimensions_cm,
+                           'packages_count', fbd.packages_count,
+                           'is_fragile', fbd.is_fragile,
+                           'declared_value', fbd.declared_value,
+                           'insurance_requested', fbd.insurance_requested,
+                           'special_instructions', fbd.special_instructions,
+                           'sender_name', fbd.sender_name,
+                           'sender_phone_masked', fbd.sender_phone_masked,
+                           'receiver_name', fbd.receiver_name,
+                           'receiver_phone_masked', fbd.receiver_phone_masked,
+                           'receiver_pays', fbd.receiver_pays,
+                           'payment_responsibility', fbd.payment_responsibility,
+                           'cod_amount', fbd.cod_amount,
+                           'freight_status', fbd.freight_status,
+                           'zone_id', fbd.zone_id,
+                           'zone_name', fbd.zone_name,
+                           'pricing_source', fbd.pricing_source,
+                           'recommended_fare', fbd.recommended_fare,
+                           'min_allowed_fare', fbd.min_allowed_fare,
+                           'pickup_otp_required', fbd.pickup_otp_required,
+                           'pickup_photo_required', fbd.pickup_photo_required,
+                           'delivery_otp_required', fbd.delivery_otp_required,
+                           'pod_photo_required', fbd.pod_photo_required
+                       )
+                   ELSE NULL END AS freight_details
             FROM rides r
             LEFT JOIN city_to_city_details c2c ON c2c.ride_id = r.id AND r.service_type = 'city_to_city'
             LEFT JOIN intercity_cities oc ON oc.id = c2c.origin_city_id
             LEFT JOIN intercity_cities dc ON dc.id = c2c.destination_city_id
+            LEFT JOIN parcel_booking_details pbd ON pbd.ride_id = r.id AND r.service_type = 'parcel'
+            LEFT JOIN rental_booking_details rbd ON rbd.ride_id = r.id AND r.service_type = 'rental'
+            LEFT JOIN rental_packages rp ON rp.id = rbd.package_id
+            LEFT JOIN freight_booking_details fbd ON fbd.ride_id = r.id AND r.service_type = 'freight'
             WHERE r.status = 'placed'
               AND (
                   (r.scheduled_pickup_at IS NULL AND r.created_at > (CURRENT_TIMESTAMP - ($1 * INTERVAL '1 second')))

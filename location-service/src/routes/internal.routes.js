@@ -12,6 +12,20 @@ function normalizeId(value) {
     return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+function sanitizeEventPayload(payload = {}) {
+    if (!payload || typeof payload !== "object") return payload;
+    const next = { ...payload };
+    if (next.ride && typeof next.ride === "object") {
+        const { ride_start_otp, ...safeRide } = next.ride;
+        next.ride = safeRide;
+    }
+    if (next.parcel_details && typeof next.parcel_details === "object") {
+        const { confirmation_pin, return_otp, ...safeParcel } = next.parcel_details;
+        next.parcel_details = safeParcel;
+    }
+    return next;
+}
+
 function internalServiceAuth(req, res, next) {
     const authHeader = req.headers.authorization;
     if (!authHeader) {
@@ -86,7 +100,7 @@ router.post("/events/ride-offer", internalServiceAuth, async (req, res) => {
         for (const room of targetRooms) {
             emitter = emitter.to(room);
         }
-        emitter.emit(event_type, { ride_id: rideId, ...payload });
+        emitter.emit(event_type, { ride_id: rideId, ...sanitizeEventPayload(payload) });
     }
 
     const fcmRecipientId = event_type === "new_ride_offer" ? passengerId : driverId;
@@ -104,7 +118,11 @@ const LIFECYCLE_EVENTS = new Set([
     "ride_arrived",
     "ride_started",
     "ride_completed",
-    "ride_cancelled"
+    "ride_cancelled",
+    "parcel_delivery_failed",
+    "parcel_retry_started",
+    "parcel_return_initiated",
+    "parcel_returned_to_sender"
 ]);
 
 function buildLifecyclePush(eventType, rideId, payload) {
@@ -145,6 +163,30 @@ function buildLifecyclePush(eventType, rideId, payload) {
             body: `This ride was cancelled${payload?.cancelled_by ? ` by ${payload.cancelled_by}` : ""}.`,
             data: { event_type: eventType, ride_id: rideId }
         };
+    case "parcel_delivery_failed":
+        return {
+            title: "Parcel Delivery Attempt Failed",
+            body: payload?.reason ? `Delivery attempt failed: ${payload.reason}` : "A parcel delivery attempt failed.",
+            data: { event_type: eventType, ride_id: rideId }
+        };
+    case "parcel_retry_started":
+        return {
+            title: "Parcel Retry Scheduled",
+            body: "Your courier has started a redelivery attempt.",
+            data: { event_type: eventType, ride_id: rideId }
+        };
+    case "parcel_return_initiated":
+        return {
+            title: "Parcel Return to Sender",
+            body: "Return-to-sender has been initiated for your parcel.",
+            data: { event_type: eventType, ride_id: rideId }
+        };
+    case "parcel_returned_to_sender":
+        return {
+            title: "Parcel Returned to Sender",
+            body: "Your parcel has been safely returned to the sender.",
+            data: { event_type: eventType, ride_id: rideId }
+        };
     default:
         return null;
     }
@@ -161,7 +203,7 @@ router.post("/events/ride-lifecycle", internalServiceAuth, async (req, res) => {
         return error(res, "Valid lifecycle event_type and ride_id are required", 400);
     }
 
-    if (event_type === "ride_completed" || event_type === "ride_cancelled") {
+    if (event_type === "ride_completed" || event_type === "ride_cancelled" || event_type === "parcel_returned_to_sender") {
         markRideTrackingEnded(rideId);
         await Promise.allSettled([
             ChatModel.closeRoom(rideId),
@@ -183,7 +225,7 @@ router.post("/events/ride-lifecycle", internalServiceAuth, async (req, res) => {
         for (const room of targetRooms) {
             emitter = emitter.to(room);
         }
-        emitter.emit(event_type, { ride_id: rideId, ...payload });
+        emitter.emit(event_type, { ride_id: rideId, ...sanitizeEventPayload(payload) });
     }
 
     const pushContent = buildLifecyclePush(event_type, rideId, payload);
@@ -191,7 +233,17 @@ router.post("/events/ride-lifecycle", internalServiceAuth, async (req, res) => {
     if (pushContent) {
         if (event_type === "ride_offer_declined" && driverId) pushTargets.push(driverId);
         else if (event_type === "ride_offer_withdrawn" && passengerId) pushTargets.push(passengerId);
-        else if (["ride_arrived", "ride_started", "ride_completed"].includes(event_type) && passengerId) pushTargets.push(passengerId);
+        else if (
+            [
+                "ride_arrived",
+                "ride_started",
+                "ride_completed",
+                "parcel_delivery_failed",
+                "parcel_retry_started",
+                "parcel_return_initiated",
+                "parcel_returned_to_sender"
+            ].includes(event_type) && passengerId
+        ) pushTargets.push(passengerId);
         else if (event_type === "ride_cancelled") {
             const actor = payload?.cancelled_by;
             if (actor === "passenger" && driverId) pushTargets.push(driverId);

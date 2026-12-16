@@ -2,6 +2,9 @@ const { Pool } = require("pg");
 const RideModel = require("../models/ride.model");
 const VerticalModel = require("../models/vertical.model");
 const CabModel = require("../models/cab.model");
+const ParcelModel = require("../models/parcel.model");
+const RentalModel = require("../models/rental.model");
+const FreightModel = require("../models/freight.model");
 const ZoneModel = require("../models/zone.model");
 const SupportModel = require("../models/support.model");
 const SettlementModel = require("../models/settlement.model");
@@ -76,6 +79,12 @@ const AdminRideController = {
                         vertical = await CabModel.getCabBookingDetails(ride.id);
                     } else if (ride.service_type === "city_to_city") {
                         vertical = await VerticalModel.getCityToCityDetails(ride.id);
+                    } else if (ride.service_type === "parcel") {
+                        vertical = await ParcelModel.getParcelDetails(ride.id);
+                    } else if (ride.service_type === "rental") {
+                        vertical = await RentalModel.getRentalDetails(ride.id);
+                    } else if (ride.service_type === "freight") {
+                        vertical = await FreightModel.getFreightDetails(ride.id);
                     } else {
                         const verticalResult = await db.query(`SELECT * FROM ${verticalTable} WHERE ride_id = $1`, [ride.id]);
                         vertical = verticalResult.rows[0] || null;
@@ -106,6 +115,15 @@ const AdminRideController = {
                 passenger = null;
             }
 
+            let driverSummary = null;
+            if (ride.driver_user_id) {
+                try {
+                    driverSummary = await identityDbHelper.getDriverSummary(ride.driver_user_id);
+                } catch {
+                    driverSummary = null;
+                }
+            }
+
             let settlement = null;
             try {
                 settlement = await SettlementModel.getByRideId(ride.id);
@@ -121,8 +139,13 @@ const AdminRideController = {
                 ...(derivedPaymentStatus ? { payment_status: derivedPaymentStatus } : {}),
                 settlement,
                 vertical,
+                ...(ride.service_type === "parcel" ? { parcel_details: vertical } : {}),
+                ...(ride.service_type === "rental" ? { rental_details: vertical } : {}),
+                ...(ride.service_type === "freight" ? { freight_details: vertical } : {}),
                 vehicle_capacity: vehicleCapacity,
                 passenger,
+                driver: driverSummary ? driverSummary.driver : null,
+                vehicle: driverSummary ? driverSummary.vehicle : null,
                 stops: stopsResult.rows,
                 rating: ratingResult.rows[0] || null
             });

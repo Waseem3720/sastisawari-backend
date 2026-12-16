@@ -4,9 +4,27 @@ const StopModel = require("../models/stop.model");
 const VerticalModel = require("../models/vertical.model");
 const CabModel = require("../models/cab.model");
 const IntercityModel = require("../models/intercity.model");
+const ParcelModel = require("../models/parcel.model");
+const RentalModel = require("../models/rental.model");
+const FreightModel = require("../models/freight.model");
 const ServiceModel = require("../models/service.model");
 const { computeCabEstimateInternal } = require("./cab.controller");
+const { computeParcelEstimateInternal } = require("./parcel.controller");
+const { computeRentalEstimateInternal } = require("./rental.controller");
+const { computeFreightEstimateInternal } = require("./freight.controller");
 const { validateLatLng, validateAndNormalizeStops } = require("../services/cabPricing.service");
+const {
+    validateAndNormalizeParcelInput,
+    resolveRequiredParcelWeightKg,
+    checkVehicleEligibilityForParcel,
+    isValidCloudinaryPodUrl
+} = require("../services/parcelPricing.service");
+const {
+    validateAndNormalizeFreightInput,
+    isDriverVehicleEligibleForFreight,
+    checkVehicleEligibilityForFreight,
+    isValidCloudinaryFreightUrl
+} = require("../services/freightPricing.service");
 const { resolveCitiesForCalculation } = require("./intercity.controller");
 const {
     calculateIntercityFareBreakdown,
@@ -219,6 +237,180 @@ async function createCabBooking({ req, res, body, searchTimerSeconds, minAcceptA
             vertical_details: cabDetails,
             recommended_fare: cabDetails ? cabDetails.recommended_fare : null,
             search_timer_seconds: searchTimerSeconds
+        }, 201);
+    } catch (err) {
+        await client.query("ROLLBACK").catch(() => { });
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function createParcelBooking({ req, res, body, searchTimerSeconds, minAcceptAmount }) {
+    if (req.user?.primary_role !== "passenger") {
+        return error(res, "Access restricted to passengers", 403);
+    }
+
+    const parcelSettings = await ParcelModel.getSettings();
+    if (parcelSettings.service_enabled === false) {
+        return error(res, "Parcel service is currently disabled", 400);
+    }
+
+    if (!body.pickup_address || !String(body.pickup_address).trim()) {
+        return error(res, "Pickup address is required", 400);
+    }
+    if (!body.destination_address || !String(body.destination_address).trim()) {
+        return error(res, "Destination address is required", 400);
+    }
+
+    const verticalInput = body.vertical_data && typeof body.vertical_data === "object" ? body.vertical_data : {};
+    const { paymentMethod, scheduledPickupAt, errorMessage } = parsePaymentMethodAndSchedule(body, verticalInput);
+    if (errorMessage) {
+        return error(res, errorMessage, 400);
+    }
+
+    const normalizedParcel = validateAndNormalizeParcelInput({
+        verticalInput,
+        paymentMethod,
+        parcelSettings
+    });
+
+    const estimate = await computeParcelEstimateInternal({
+        vehicleTypeCode: body.vehicle_type_code,
+        pickupLat: body.pickup_latitude,
+        pickupLng: body.pickup_longitude,
+        destLat: body.destination_latitude,
+        destLng: body.destination_longitude,
+        stops: body.stops || [],
+        estimatedDistanceKm: body.estimated_distance_km,
+        estimatedDurationMins: body.estimated_duration_mins,
+        weightTier: normalizedParcel.weight_tier,
+        weightKg: normalizedParcel.weight_kg,
+        deliveryMode: normalizedParcel.delivery_mode,
+        isFragile: normalizedParcel.is_fragile,
+        declaredValue: normalizedParcel.declared_value,
+        insuranceRequested: normalizedParcel.insurance_requested,
+        receiverPays: normalizedParcel.receiver_pays,
+        requireRule: false
+    });
+
+    const hasProposed =
+        body.passenger_proposed_fare !== undefined
+        && body.passenger_proposed_fare !== null
+        && body.passenger_proposed_fare !== "";
+    const proposedFare = hasProposed
+        ? Number(body.passenger_proposed_fare)
+        : (estimate.breakdown ? estimate.breakdown.recommended_fare : NaN);
+
+    if (!Number.isFinite(proposedFare) || proposedFare <= 0) {
+        return error(res, "Valid passenger proposed fare is required", 400);
+    }
+    if (minAcceptAmount > 0 && proposedFare < minAcceptAmount) {
+        return error(res, `Minimum ride amount is Rs ${minAcceptAmount}`, 400);
+    }
+    if (
+        estimate.breakdown
+        && estimate.breakdown.min_allowed_bid_fare > 0
+        && proposedFare < estimate.breakdown.min_allowed_bid_fare
+    ) {
+        return error(
+            res,
+            `Proposed fare cannot be below minimum allowed Parcel fare (Rs ${estimate.breakdown.min_allowed_bid_fare})`,
+            400
+        );
+    }
+
+    const idempotencyKey = String(req.headers["idempotency-key"] || body.idempotency_key || "").trim() || null;
+    const order_id = generateOrderId();
+    const pickupOtp = generateRideOTP();
+    let deliveryPin = generateParcelPIN();
+    if (deliveryPin === pickupOtp) {
+        deliveryPin = generateParcelPIN();
+    }
+
+    const effectiveAutoAccept = parcelSettings.bidding_enabled === false
+        ? true
+        : Boolean(body.auto_accept_enabled);
+    const effectiveProposedFare = parcelSettings.bidding_enabled === false && estimate.breakdown
+        ? Number(estimate.breakdown.recommended_fare)
+        : Number(proposedFare.toFixed(2));
+
+    const client = await db.pool.connect();
+    try {
+        await client.query("BEGIN");
+
+        if (idempotencyKey) {
+            const replayRide = await RideModel.findByPassengerIdempotencyKey(req.user.id, idempotencyKey, client);
+            if (replayRide) {
+                await client.query("COMMIT");
+                const [existingStops, existingParcelDetails] = await Promise.all([
+                    StopModel.getStops(replayRide.id),
+                    ParcelModel.getParcelDetails(replayRide.id)
+                ]);
+                return success(res, "Parcel booking already created for this request", {
+                    ride: replayRide,
+                    stops: existingStops,
+                    parcel_details: existingParcelDetails,
+                    vertical_details: existingParcelDetails,
+                    recommended_fare: existingParcelDetails ? existingParcelDetails.recommended_fare : null,
+                    search_timer_seconds: parcelSettings.search_timer_seconds || searchTimerSeconds,
+                    idempotent_replay: true
+                }, 200);
+            }
+        }
+
+        const ride = await RideModel.createRide({
+            order_id,
+            service_type: "parcel",
+            passenger_user_id: req.user.id,
+            vehicle_type_code: estimate.vt.code,
+            pickup_address: String(body.pickup_address).trim(),
+            pickup_latitude: estimate.routeInfo.pickup.lat,
+            pickup_longitude: estimate.routeInfo.pickup.lng,
+            destination_address: String(body.destination_address).trim(),
+            destination_latitude: estimate.routeInfo.destination.lat,
+            destination_longitude: estimate.routeInfo.destination.lng,
+            estimated_distance_km: estimate.routeInfo.distance_km,
+            estimated_duration_mins: estimate.routeInfo.duration_mins,
+            passenger_proposed_fare: effectiveProposedFare,
+            surge_multiplier: 1.0,
+            ride_start_otp: pickupOtp,
+            auto_accept_enabled: effectiveAutoAccept,
+            zone_id: estimate.zone ? estimate.zone.id : null,
+            scheduled_pickup_at: scheduledPickupAt,
+            idempotency_key: idempotencyKey,
+            payment_method: paymentMethod,
+            payment_status: "pending"
+        }, client);
+
+        const insertedStops = estimate.routeInfo.stops.length > 0
+            ? await StopModel.addStops(ride.id, estimate.routeInfo.stops, client)
+            : [];
+
+        const parcelDetails = await ParcelModel.saveParcelBookingDetails(ride.id, {
+            ...normalizedParcel,
+            confirmation_pin: deliveryPin,
+            zone_id: estimate.zone ? estimate.zone.id : null,
+            zone_name: estimate.zone ? estimate.zone.name : null,
+            pricing_source: estimate.breakdown ? estimate.breakdown.pricing_source : "vehicle_default",
+            recommended_fare: estimate.breakdown ? estimate.breakdown.recommended_fare : null,
+            min_allowed_fare: estimate.breakdown ? estimate.breakdown.min_allowed_bid_fare : null,
+            fare_breakdown: estimate.breakdown || null,
+            cod_amount: normalizedParcel.receiver_pays ? effectiveProposedFare : 0,
+            pickup_otp_required: Boolean(parcelSettings.pickup_otp_required),
+            delivery_otp_required: Boolean(parcelSettings.delivery_otp_required),
+            pod_required: Boolean(parcelSettings.pod_photo_required),
+            max_delivery_attempts: Number(parcelSettings.max_delivery_attempts || 2)
+        }, client);
+
+        await client.query("COMMIT");
+        return success(res, "Parcel booking requested successfully. Searching for nearby couriers...", {
+            ride,
+            stops: insertedStops,
+            parcel_details: parcelDetails,
+            vertical_details: parcelDetails,
+            recommended_fare: parcelDetails ? parcelDetails.recommended_fare : null,
+            search_timer_seconds: parcelSettings.search_timer_seconds || searchTimerSeconds
         }, 201);
     } catch (err) {
         await client.query("ROLLBACK").catch(() => { });
@@ -481,6 +673,526 @@ async function createIntercityBooking({ req, res, body, searchTimerSeconds, minA
     }
 }
 
+async function createParcelBooking({ req, res, body, searchTimerSeconds, minAcceptAmount }) {
+    if (req.user?.primary_role !== "passenger") {
+        return error(res, "Access restricted to passengers", 403);
+    }
+
+    const parcelSettings = await ParcelModel.getSettings();
+    if (parcelSettings.service_enabled === false) {
+        return error(res, "Parcel service is currently disabled", 400);
+    }
+
+    if (!body.pickup_address || !String(body.pickup_address).trim()) {
+        return error(res, "Pickup address is required", 400);
+    }
+    if (!body.destination_address || !String(body.destination_address).trim()) {
+        return error(res, "Destination address is required", 400);
+    }
+
+    const verticalInput = body.vertical_data && typeof body.vertical_data === "object" ? body.vertical_data : {};
+    const { paymentMethod, scheduledPickupAt, errorMessage } = parsePaymentMethodAndSchedule(body, verticalInput);
+    if (errorMessage) {
+        return error(res, errorMessage, 400);
+    }
+
+    const normalizedParcel = validateAndNormalizeParcelInput({
+        verticalInput,
+        paymentMethod,
+        parcelSettings
+    });
+
+    const estimate = await computeParcelEstimateInternal({
+        vehicleTypeCode: body.vehicle_type_code,
+        pickupLat: body.pickup_latitude,
+        pickupLng: body.pickup_longitude,
+        destLat: body.destination_latitude,
+        destLng: body.destination_longitude,
+        stops: body.stops || [],
+        estimatedDistanceKm: body.estimated_distance_km,
+        estimatedDurationMins: body.estimated_duration_mins,
+        weightTier: normalizedParcel.weight_tier,
+        weightKg: normalizedParcel.weight_kg,
+        deliveryMode: normalizedParcel.delivery_mode,
+        isFragile: normalizedParcel.is_fragile,
+        declaredValue: normalizedParcel.declared_value,
+        insuranceRequested: normalizedParcel.insurance_requested,
+        receiverPays: normalizedParcel.receiver_pays,
+        requireRule: false
+    });
+
+    const hasProposed =
+        body.passenger_proposed_fare !== undefined
+        && body.passenger_proposed_fare !== null
+        && body.passenger_proposed_fare !== "";
+    const proposedFare = hasProposed
+        ? Number(body.passenger_proposed_fare)
+        : (estimate.breakdown ? estimate.breakdown.recommended_fare : NaN);
+
+    if (!Number.isFinite(proposedFare) || proposedFare <= 0) {
+        return error(res, "Valid passenger proposed fare is required", 400);
+    }
+    if (minAcceptAmount > 0 && proposedFare < minAcceptAmount) {
+        return error(res, `Minimum ride amount is Rs ${minAcceptAmount}`, 400);
+    }
+    if (
+        estimate.breakdown
+        && estimate.breakdown.min_allowed_bid_fare > 0
+        && proposedFare < estimate.breakdown.min_allowed_bid_fare
+    ) {
+        return error(
+            res,
+            `Proposed fare cannot be below minimum allowed Parcel fare (Rs ${estimate.breakdown.min_allowed_bid_fare})`,
+            400
+        );
+    }
+
+    const idempotencyKey = String(req.headers["idempotency-key"] || body.idempotency_key || "").trim() || null;
+    const order_id = generateOrderId();
+    const pickupOtp = generateRideOTP();
+    let deliveryPin = generateParcelPIN();
+    if (deliveryPin === pickupOtp) {
+        deliveryPin = generateParcelPIN();
+    }
+
+    const effectiveAutoAccept = parcelSettings.bidding_enabled === false
+        ? true
+        : Boolean(body.auto_accept_enabled);
+    const effectiveProposedFare = parcelSettings.bidding_enabled === false && estimate.breakdown
+        ? Number(estimate.breakdown.recommended_fare)
+        : Number(proposedFare.toFixed(2));
+
+    const client = await db.pool.connect();
+    try {
+        await client.query("BEGIN");
+
+        if (idempotencyKey) {
+            const replayRide = await RideModel.findByPassengerIdempotencyKey(req.user.id, idempotencyKey, client);
+            if (replayRide) {
+                await client.query("COMMIT");
+                const [existingStops, existingParcelDetails] = await Promise.all([
+                    StopModel.getStops(replayRide.id),
+                    ParcelModel.getParcelDetails(replayRide.id)
+                ]);
+                return success(res, "Parcel booking already created for this request", {
+                    ride: replayRide,
+                    stops: existingStops,
+                    parcel_details: existingParcelDetails,
+                    vertical_details: existingParcelDetails,
+                    recommended_fare: existingParcelDetails ? existingParcelDetails.recommended_fare : null,
+                    search_timer_seconds: parcelSettings.search_timer_seconds || searchTimerSeconds,
+                    idempotent_replay: true
+                }, 200);
+            }
+        }
+
+        const ride = await RideModel.createRide({
+            order_id,
+            service_type: "parcel",
+            passenger_user_id: req.user.id,
+            vehicle_type_code: estimate.vt.code,
+            pickup_address: String(body.pickup_address).trim(),
+            pickup_latitude: estimate.routeInfo.pickup.lat,
+            pickup_longitude: estimate.routeInfo.pickup.lng,
+            destination_address: String(body.destination_address).trim(),
+            destination_latitude: estimate.routeInfo.destination.lat,
+            destination_longitude: estimate.routeInfo.destination.lng,
+            estimated_distance_km: estimate.routeInfo.distance_km,
+            estimated_duration_mins: estimate.routeInfo.duration_mins,
+            passenger_proposed_fare: effectiveProposedFare,
+            surge_multiplier: 1.0,
+            ride_start_otp: pickupOtp,
+            auto_accept_enabled: effectiveAutoAccept,
+            zone_id: estimate.zone ? estimate.zone.id : null,
+            scheduled_pickup_at: scheduledPickupAt,
+            idempotency_key: idempotencyKey,
+            payment_method: paymentMethod,
+            payment_status: "pending"
+        }, client);
+
+        const insertedStops = estimate.routeInfo.stops.length > 0
+            ? await StopModel.addStops(ride.id, estimate.routeInfo.stops, client)
+            : [];
+
+        const parcelDetails = await ParcelModel.saveParcelBookingDetails(ride.id, {
+            ...normalizedParcel,
+            confirmation_pin: deliveryPin,
+            zone_id: estimate.zone ? estimate.zone.id : null,
+            zone_name: estimate.zone ? estimate.zone.name : null,
+            pricing_source: estimate.breakdown ? estimate.breakdown.pricing_source : "vehicle_default",
+            recommended_fare: estimate.breakdown ? estimate.breakdown.recommended_fare : null,
+            min_allowed_fare: estimate.breakdown ? estimate.breakdown.min_allowed_bid_fare : null,
+            fare_breakdown: estimate.breakdown || null,
+            cod_amount: normalizedParcel.receiver_pays ? effectiveProposedFare : 0,
+            pickup_otp_required: Boolean(parcelSettings.pickup_otp_required),
+            delivery_otp_required: Boolean(parcelSettings.delivery_otp_required),
+            pod_required: Boolean(parcelSettings.pod_photo_required),
+            max_delivery_attempts: Number(parcelSettings.max_delivery_attempts || 2)
+        }, client);
+
+        await client.query("COMMIT");
+        return success(res, "Parcel booking requested successfully. Searching for nearby couriers...", {
+            ride,
+            stops: insertedStops,
+            parcel_details: parcelDetails,
+            vertical_details: parcelDetails,
+            recommended_fare: parcelDetails ? parcelDetails.recommended_fare : null,
+            search_timer_seconds: parcelSettings.search_timer_seconds || searchTimerSeconds
+        }, 201);
+    } catch (err) {
+        await client.query("ROLLBACK").catch(() => { });
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function createRentalBooking({ req, res, body, searchTimerSeconds, minAcceptAmount }) {
+    if (req.user?.primary_role !== "passenger") {
+        return error(res, "Access restricted to passengers", 403);
+    }
+
+    const rentalSettings = await RentalModel.getSettings();
+    if (rentalSettings.service_enabled === false) {
+        return error(res, "Rental service is currently disabled", 400);
+    }
+
+    if (!body.pickup_address || body.pickup_latitude == null || body.pickup_longitude == null) {
+        return error(res, "Pickup address and GPS coordinates are required", 400);
+    }
+
+    const verticalInput = body.vertical_data && typeof body.vertical_data === "object" ? body.vertical_data : {};
+    const { paymentMethod, scheduledPickupAt, errorMessage } = parsePaymentMethodAndSchedule(body, verticalInput);
+    if (errorMessage) {
+        return error(res, errorMessage, 400);
+    }
+
+    const estimate = await computeRentalEstimateInternal({
+        packageId: verticalInput.package_id ?? body.package_id,
+        vehicleTypeCode: body.vehicle_type_code,
+        bookedHours: verticalInput.booked_hours ?? body.booked_hours,
+        withDriver: verticalInput.with_driver ?? body.with_driver,
+        pickupLat: body.pickup_latitude,
+        pickupLng: body.pickup_longitude,
+        destLat: body.destination_latitude,
+        destLng: body.destination_longitude,
+        destinationAddress: body.destination_address,
+        stops: body.stops || [],
+        scheduledPickupAt
+    });
+
+    const hasProposed =
+        body.passenger_proposed_fare !== undefined
+        && body.passenger_proposed_fare !== null
+        && body.passenger_proposed_fare !== "";
+    const proposedFare = hasProposed
+        ? Number(body.passenger_proposed_fare)
+        : Number(estimate.breakdown.recommended_fare);
+
+    if (!Number.isFinite(proposedFare) || proposedFare <= 0) {
+        return error(res, "Valid passenger proposed fare is required", 400);
+    }
+    if (minAcceptAmount > 0 && proposedFare < minAcceptAmount) {
+        return error(res, `Minimum ride amount is Rs ${minAcceptAmount}`, 400);
+    }
+    if (
+        rentalSettings.bidding_enabled !== false
+        && estimate.breakdown.min_allowed_bid_fare > 0
+        && proposedFare < estimate.breakdown.min_allowed_bid_fare
+    ) {
+        return error(
+            res,
+            `Proposed fare cannot be below minimum allowed Rental fare (Rs ${estimate.breakdown.min_allowed_bid_fare})`,
+            400
+        );
+    }
+
+    const effectiveAutoAccept = rentalSettings.bidding_enabled === false
+        ? true
+        : Boolean(body.auto_accept_enabled);
+    const effectiveProposedFare = rentalSettings.bidding_enabled === false
+        ? Number(estimate.breakdown.recommended_fare)
+        : Number(proposedFare.toFixed(2));
+
+    const idempotencyKey = String(req.headers["idempotency-key"] || body.idempotency_key || "").trim() || null;
+    const order_id = generateOrderId();
+    const start_otp = generateRideOTP();
+
+    const client = await db.pool.connect();
+    try {
+        await client.query("BEGIN");
+
+        if (idempotencyKey) {
+            const replayRide = await RideModel.findByPassengerIdempotencyKey(req.user.id, idempotencyKey, client);
+            if (replayRide) {
+                await client.query("COMMIT");
+                const [existingStops, existingRentalDetails] = await Promise.all([
+                    StopModel.getStops(replayRide.id),
+                    RentalModel.getRentalDetails(replayRide.id)
+                ]);
+                return success(res, "Rental booking already created for this request", {
+                    ride: replayRide,
+                    stops: existingStops,
+                    rental_details: existingRentalDetails,
+                    vertical_details: existingRentalDetails,
+                    recommended_fare: existingRentalDetails ? existingRentalDetails.recommended_fare : null,
+                    search_timer_seconds: rentalSettings.search_timer_seconds || searchTimerSeconds,
+                    idempotent_replay: true
+                }, 200);
+            }
+        }
+
+        const ride = await RideModel.createRide({
+            order_id,
+            service_type: "rental",
+            passenger_user_id: req.user.id,
+            vehicle_type_code: estimate.vt.code,
+            pickup_address: String(body.pickup_address).trim(),
+            pickup_latitude: estimate.routeInfo.pickup.lat,
+            pickup_longitude: estimate.routeInfo.pickup.lng,
+            destination_address: body.destination_address ? String(body.destination_address).trim() : null,
+            destination_latitude: estimate.routeInfo.destination.lat,
+            destination_longitude: estimate.routeInfo.destination.lng,
+            estimated_distance_km: estimate.pkg.included_distance_km,
+            estimated_duration_mins: Number(estimate.normalizedInput.booked_hours) * 60,
+            passenger_proposed_fare: effectiveProposedFare,
+            surge_multiplier: 1.0,
+            ride_start_otp: start_otp,
+            auto_accept_enabled: effectiveAutoAccept,
+            zone_id: null,
+            scheduled_pickup_at: scheduledPickupAt,
+            idempotency_key: idempotencyKey,
+            payment_method: paymentMethod,
+            payment_status: "pending"
+        }, client);
+
+        const insertedStops = estimate.routeInfo.stops.length > 0
+            ? await StopModel.addStops(ride.id, estimate.routeInfo.stops, client)
+            : [];
+
+        const rentalDetails = await RentalModel.saveRentalBookingDetails(ride.id, {
+            package_id: estimate.pkg.id,
+            package_title: estimate.pkg.title,
+            with_driver: estimate.normalizedInput.with_driver,
+            booked_hours: estimate.normalizedInput.booked_hours,
+            base_fare: estimate.pkg.base_fare,
+            included_hours: estimate.pkg.included_hours,
+            included_distance_km: estimate.pkg.included_distance_km,
+            extra_km_fare: estimate.pkg.extra_km_fare,
+            extra_hour_fare: estimate.pkg.extra_hour_fare,
+            recommended_fare: estimate.breakdown.recommended_fare,
+            min_allowed_fare: estimate.breakdown.min_allowed_bid_fare,
+            fare_breakdown: estimate.breakdown
+        }, client);
+
+        await client.query("COMMIT");
+        return success(res, "Rental booking requested successfully. Searching for nearby captains...", {
+            ride,
+            stops: insertedStops,
+            rental_details: rentalDetails,
+            vertical_details: rentalDetails,
+            recommended_fare: rentalDetails ? rentalDetails.recommended_fare : null,
+            search_timer_seconds: rentalSettings.search_timer_seconds || searchTimerSeconds
+        }, 201);
+    } catch (err) {
+        await client.query("ROLLBACK").catch(() => { });
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+async function createFreightBooking({ req, res, body, searchTimerSeconds, minAcceptAmount }) {
+    if (req.user?.primary_role !== "passenger") {
+        return error(res, "Access restricted to passengers", 403);
+    }
+
+    await FreightModel.ensureTables();
+    const freightSettings = await FreightModel.getSettings();
+    if (freightSettings.service_enabled === false) {
+        return error(res, "Freight service is currently disabled", 400);
+    }
+
+    if (!body.pickup_address || !String(body.pickup_address).trim()) {
+        return error(res, "Pickup address is required", 400);
+    }
+    if (!body.destination_address || !String(body.destination_address).trim()) {
+        return error(res, "Destination address is required", 400);
+    }
+
+    const verticalInput = body.vertical_data && typeof body.vertical_data === "object" ? body.vertical_data : {};
+    const { paymentMethod, scheduledPickupAt, errorMessage } = parsePaymentMethodAndSchedule(body, verticalInput);
+    if (errorMessage) {
+        return error(res, errorMessage, 400);
+    }
+
+    const normalizedFreight = validateAndNormalizeFreightInput({
+        verticalInput,
+        vehicleTypeCode: body.vehicle_type_code,
+        paymentMethod,
+        scheduledPickupAt,
+        freightSettings
+    });
+
+    const estimate = await computeFreightEstimateInternal({
+        vehicleTypeCode: normalizedFreight.vehicle_type_code,
+        vehicleCategory: normalizedFreight.vehicle_category,
+        pickupLat: body.pickup_latitude,
+        pickupLng: body.pickup_longitude,
+        destLat: body.destination_latitude,
+        destLng: body.destination_longitude,
+        stops: body.stops || [],
+        estimatedDistanceKm: body.estimated_distance_km,
+        estimatedDurationMins: body.estimated_duration_mins,
+        loadersCount: normalizedFreight.loaders_count,
+        closedBodyRequired: normalizedFreight.closed_body_required,
+        passengerAssistRide: normalizedFreight.passenger_assist_ride,
+        weightKg: normalizedFreight.weight_kg,
+        dimensionsCm: normalizedFreight.dimensions_cm,
+        isFragile: normalizedFreight.is_fragile,
+        declaredValue: normalizedFreight.declared_value,
+        insuranceRequested: normalizedFreight.insurance_requested,
+        receiverPays: normalizedFreight.receiver_pays,
+        requireRule: false
+    });
+
+    const fixedOnlyMode = freightSettings.bidding_enabled === false;
+    const hasProposed =
+        body.passenger_proposed_fare !== undefined
+        && body.passenger_proposed_fare !== null
+        && body.passenger_proposed_fare !== "";
+
+    let proposedFare = NaN;
+    if (fixedOnlyMode) {
+        if (!estimate.breakdown) {
+            return error(res, "Freight vehicle pricing rule is required when fixed pricing is active", 400);
+        }
+        proposedFare = Number(estimate.breakdown.recommended_fare);
+    } else {
+        proposedFare = hasProposed
+            ? Number(body.passenger_proposed_fare)
+            : (estimate.breakdown ? Number(estimate.breakdown.recommended_fare) : NaN);
+    }
+
+    if (!Number.isFinite(proposedFare) || proposedFare <= 0) {
+        return error(res, "Valid passenger proposed fare is required", 400);
+    }
+    if (minAcceptAmount > 0 && proposedFare < minAcceptAmount) {
+        return error(res, `Minimum ride amount is Rs ${minAcceptAmount}`, 400);
+    }
+    if (
+        !fixedOnlyMode
+        && estimate.breakdown
+        && estimate.breakdown.min_allowed_bid_fare > 0
+        && proposedFare < estimate.breakdown.min_allowed_bid_fare
+    ) {
+        return error(
+            res,
+            `Proposed fare cannot be below minimum allowed Freight fare (Rs ${estimate.breakdown.min_allowed_bid_fare})`,
+            400
+        );
+    }
+
+    const idempotencyKey = String(req.headers["idempotency-key"] || body.idempotency_key || "").trim() || null;
+    const order_id = generateOrderId();
+    const start_otp = generateRideOTP();
+    const confirmationPin = generateParcelPIN();
+    const effectiveAutoAccept = fixedOnlyMode || Boolean(freightSettings.fixed_price_auto_accept) || Boolean(body.auto_accept_enabled);
+
+    const client = await db.pool.connect();
+    try {
+        await client.query("BEGIN");
+
+        if (idempotencyKey) {
+            const replayRide = await RideModel.findByPassengerIdempotencyKey(req.user.id, idempotencyKey, client);
+            if (replayRide) {
+                const [replayStops, replayFreight] = await Promise.all([
+                    StopModel.getStops(replayRide.id),
+                    FreightModel.getFreightDetails(replayRide.id, client)
+                ]);
+                await client.query("COMMIT");
+                return success(res, "Freight booking already created for this request", {
+                    ride: replayRide,
+                    stops: replayStops,
+                    freight_details: replayFreight,
+                    vertical_details: replayFreight,
+                    recommended_fare: replayFreight ? replayFreight.recommended_fare : null,
+                    search_timer_seconds: freightSettings.search_timer_seconds || searchTimerSeconds,
+                    idempotent_replay: true
+                }, 200);
+            }
+        }
+
+        const ride = await RideModel.createRide({
+            order_id,
+            service_type: "freight",
+            passenger_user_id: req.user.id,
+            vehicle_type_code: normalizedFreight.vehicle_type_code,
+            pickup_address: String(body.pickup_address).trim(),
+            pickup_latitude: estimate.routeInfo.pickup.lat,
+            pickup_longitude: estimate.routeInfo.pickup.lng,
+            destination_address: String(body.destination_address).trim(),
+            destination_latitude: estimate.routeInfo.destination.lat,
+            destination_longitude: estimate.routeInfo.destination.lng,
+            estimated_distance_km: estimate.routeInfo.distance_km,
+            estimated_duration_mins: estimate.routeInfo.duration_mins,
+            passenger_proposed_fare: Number(proposedFare.toFixed(2)),
+            surge_multiplier: Number(estimate.zone?.surge_multiplier || 1.0),
+            ride_start_otp: start_otp,
+            auto_accept_enabled: effectiveAutoAccept,
+            zone_id: estimate.zone?.id || null,
+            scheduled_pickup_at: scheduledPickupAt,
+            idempotency_key: idempotencyKey,
+            payment_method: paymentMethod,
+            payment_status: "pending"
+        }, client);
+
+        let insertedStops = [];
+        if (estimate.routeInfo.stops.length > 0) {
+            insertedStops = await StopModel.addStops(ride.id, estimate.routeInfo.stops, client);
+        }
+
+        const bd = estimate.breakdown;
+        const freightDetails = await FreightModel.saveFreightBookingDetails(ride.id, {
+            ...normalizedFreight,
+            vehicle_base_charge: bd ? bd.vehicle_base_charge : Number(proposedFare.toFixed(2)),
+            loaders_charge: bd ? bd.loaders_charge : Number((normalizedFreight.loaders_count * Number(freightSettings.loader_rate_per_person || 500)).toFixed(2)),
+            cod_amount: normalizedFreight.receiver_pays ? Number(proposedFare.toFixed(2)) : 0,
+            zone_id: estimate.zone?.id || null,
+            zone_name: estimate.zone?.name || null,
+            pricing_source: bd ? bd.pricing_source : "passenger_proposed",
+            recommended_fare: bd ? bd.recommended_fare : Number(proposedFare.toFixed(2)),
+            min_allowed_fare: bd ? bd.min_allowed_bid_fare : null,
+            extra_stops_charge: bd ? bd.extra_stops_charge : 0,
+            closed_body_surcharge: bd ? bd.closed_body_surcharge : 0,
+            passenger_assist_charge: bd ? bd.passenger_assist_charge : 0,
+            waiting_charge_per_min: bd ? bd.waiting_charge_per_min : Number(freightSettings.waiting_charge_per_min || 0),
+            fare_breakdown: bd || {},
+            pickup_otp_required: Boolean(freightSettings.pickup_otp_required),
+            pickup_photo_required: Boolean(freightSettings.pickup_photo_required),
+            delivery_otp_required: freightSettings.delivery_otp_required !== false,
+            confirmation_pin: confirmationPin,
+            pod_photo_required: Boolean(freightSettings.pod_photo_required),
+            max_delivery_attempts: Number(freightSettings.max_delivery_attempts || 2)
+        }, client);
+
+        await client.query("COMMIT");
+        return success(res, "Freight booking requested successfully. Searching for nearby captains...", {
+            ride,
+            stops: insertedStops,
+            freight_details: freightDetails,
+            vertical_details: freightDetails,
+            recommended_fare: freightDetails ? freightDetails.recommended_fare : null,
+            search_timer_seconds: freightSettings.search_timer_seconds || searchTimerSeconds
+        }, 201);
+    } catch (err) {
+        await client.query("ROLLBACK").catch(() => { });
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
 const RideController = {
     // POST /api/v1/rides/request (Creates request across all 5 verticals)
     async createRide(req, res) {
@@ -519,6 +1231,33 @@ const RideController = {
             }
             if (service_type === "city_to_city") {
                 return await createIntercityBooking({
+                    req,
+                    res,
+                    body: req.body,
+                    searchTimerSeconds,
+                    minAcceptAmount
+                });
+            }
+            if (service_type === "parcel") {
+                return await createParcelBooking({
+                    req,
+                    res,
+                    body: req.body,
+                    searchTimerSeconds,
+                    minAcceptAmount
+                });
+            }
+            if (service_type === "rental") {
+                return await createRentalBooking({
+                    req,
+                    res,
+                    body: req.body,
+                    searchTimerSeconds,
+                    minAcceptAmount
+                });
+            }
+            if (service_type === "freight") {
+                return await createFreightBooking({
                     req,
                     res,
                     body: req.body,
@@ -678,11 +1417,19 @@ const RideController = {
             } else if (ride.service_type === "city_to_city") {
                 verticalDetails = await VerticalModel.getCityToCityDetails(rideId);
             } else if (ride.service_type === "rental") {
-                verticalDetails = await VerticalModel.getRentalBookingDetails(rideId);
+                verticalDetails = await RentalModel.getRentalDetails(rideId);
             } else if (ride.service_type === "parcel") {
-                verticalDetails = await VerticalModel.getParcelDetails(rideId);
+                const rawParcel = await ParcelModel.getParcelDetails(rideId);
+                verticalDetails = ParcelModel.sanitizeParcelDetailsForViewer(rawParcel, {
+                    isPassenger,
+                    isAssignedDriver
+                });
             } else if (ride.service_type === "freight") {
-                verticalDetails = await VerticalModel.getFreightDetails(rideId);
+                const rawFreight = await FreightModel.getFreightDetails(rideId);
+                verticalDetails = FreightModel.sanitizeFreightDetailsForViewer(rawFreight, {
+                    isPassenger,
+                    isAssignedDriver
+                });
             }
 
             const [driverSummary, vehicleTypeInfo] = await Promise.all([
@@ -695,6 +1442,9 @@ const RideController = {
                 stops,
                 vertical_details: verticalDetails,
                 ...(ride.service_type === "cab" ? { cab_details: verticalDetails } : {}),
+                ...(ride.service_type === "parcel" ? { parcel_details: verticalDetails } : {}),
+                ...(ride.service_type === "rental" ? { rental_details: verticalDetails } : {}),
+                ...(ride.service_type === "freight" ? { freight_details: verticalDetails } : {}),
                 vehicle_capacity: vehicleTypeInfo?.seating_capacity ?? null,
                 driver: driverSummary ? driverSummary.driver : null,
                 vehicle: driverSummary ? driverSummary.vehicle : null
@@ -787,7 +1537,17 @@ const RideController = {
 
             let cancellationFee = 0;
             let cancellationFeeCharged = false;
-            if (["accepted", "arrived"].includes(cancelledResult.previous_status) && paymentDb.pool) {
+            let skipFreeScheduledRentalFee = false;
+            if (ride.service_type === "rental" && ride.scheduled_pickup_at) {
+                try {
+                    const rSettings = await RentalModel.getSettings();
+                    const msUntilPickup = new Date(ride.scheduled_pickup_at).getTime() - Date.now();
+                    if (msUntilPickup >= Number(rSettings.cancellation_free_window_mins || 0) * 60000) {
+                        skipFreeScheduledRentalFee = true;
+                    }
+                } catch { /* fallback cleanly */ }
+            }
+            if (!skipFreeScheduledRentalFee && ["accepted", "arrived"].includes(cancelledResult.previous_status) && paymentDb.pool) {
                 try {
                     const financialSettings = await paymentDb.getFinancialSettings();
                     cancellationFee = computeCancellationFee(ride, financialSettings);
@@ -850,15 +1610,85 @@ const RideController = {
                 searchTimerSeconds
             });
 
-            if (requests.some((r) => r.service_type === "city_to_city" || r.service_type === "cab")) {
+            if (requests.some((r) => ["city_to_city", "cab", "parcel", "rental", "freight"].includes(r.service_type))) {
                 const driverVehicle = await identityDb.findDriverActiveVehicle(driverId);
                 const driverVehicleCode = driverVehicle && driverVehicle.vehicle_type_active
                     ? normalizeVehicleCode(driverVehicle.vehicle_type_code)
                     : null;
+                const parcelRequestsExist = requests.some((r) => r.service_type === "parcel");
+                const rentalRequestsExist = requests.some((r) => r.service_type === "rental");
+                const freightRequestsExist = requests.some((r) => r.service_type === "freight");
+                const [parcelSettings, driverParcelFare, rentalSettings, freightSettings, driverFreightFare] = await Promise.all([
+                    parcelRequestsExist ? ParcelModel.getSettings() : Promise.resolve(null),
+                    parcelRequestsExist && driverVehicleCode ? ParcelModel.findAnyVehicleFare(driverVehicleCode) : Promise.resolve(null),
+                    rentalRequestsExist ? RentalModel.getSettings() : Promise.resolve(null),
+                    freightRequestsExist ? FreightModel.getSettings() : Promise.resolve(null),
+                    freightRequestsExist && driverVehicleCode ? FreightModel.findAnyVehicleFare(driverVehicleCode) : Promise.resolve(null)
+                ]);
+
                 requests = requests.filter((rideItem) => {
-                    if (rideItem.service_type !== "city_to_city" && rideItem.service_type !== "cab") return true;
+                    if (!["city_to_city", "cab", "parcel", "rental", "freight"].includes(rideItem.service_type)) return true;
                     if (!driverVehicleCode) return false;
-                    return normalizeVehicleCode(rideItem.vehicle_type_code) === driverVehicleCode;
+                    if (rideItem.service_type === "freight") {
+                        if (freightSettings && freightSettings.service_enabled === false) return false;
+                        const fd = rideItem.freight_details;
+                        const matches = isDriverVehicleEligibleForFreight({
+                            driverVehicleCode,
+                            requestedVehicleCode: rideItem.vehicle_type_code,
+                            requestedCategory: fd?.vehicle_category
+                        });
+                        if (!matches) return false;
+                        const elig = checkVehicleEligibilityForFreight({
+                            vehicleType: {
+                                code: driverVehicle.vehicle_type_code,
+                                max_weight_kg: driverVehicle.max_weight_kg,
+                                is_active: driverVehicle.vehicle_type_active
+                            },
+                            vehicleCategoryEnum: fd?.vehicle_category || driverVehicleCode,
+                            vehicleTypeCode: driverVehicleCode,
+                            freightSettings,
+                            freightVehicleFare: driverFreightFare,
+                            weightKg: fd?.weight_kg != null ? Number(fd.weight_kg) : null
+                        });
+                        return elig.eligible;
+                    }
+                    if (normalizeVehicleCode(rideItem.vehicle_type_code) !== driverVehicleCode) return false;
+                    if (rideItem.service_type === "rental") {
+                        if (rentalSettings && rentalSettings.service_enabled === false) return false;
+                        const allowedRental = Array.isArray(rentalSettings?.allowed_vehicle_codes)
+                            ? rentalSettings.allowed_vehicle_codes.map(normalizeVehicleCode).filter(Boolean)
+                            : [];
+                        if (allowedRental.length > 0 && !allowedRental.includes(driverVehicleCode)) return false;
+                        return true;
+                    }
+                    if (rideItem.service_type === "parcel") {
+                        if (parcelSettings && parcelSettings.service_enabled === false) return false;
+                        const pd = rideItem.parcel_details;
+                        let requiredCapacityKg = 0;
+                        if (pd) {
+                            try {
+                                requiredCapacityKg = resolveRequiredParcelWeightKg({
+                                    weightTierCode: pd.weight_tier,
+                                    weightKg: pd.weight_kg,
+                                    parcelSettings
+                                }).requiredCapacityKg;
+                            } catch {
+                                return false;
+                            }
+                        }
+                        const elig = checkVehicleEligibilityForParcel({
+                            vehicleType: {
+                                code: driverVehicle.vehicle_type_code,
+                                max_weight_kg: driverVehicle.max_weight_kg,
+                                is_active: driverVehicle.vehicle_type_active
+                            },
+                            parcelSettings,
+                            parcelVehicleFare: driverParcelFare,
+                            requiredCapacityKg
+                        });
+                        return elig.eligible;
+                    }
+                    return true;
                 });
             }
 
@@ -885,7 +1715,28 @@ const RideController = {
                 }
             }
 
-            requests = requests.map((item) => sanitizeRideForViewer(item, driverId));
+            requests = requests.map((item) => {
+                const safeItem = sanitizeRideForViewer(item, driverId);
+                if (safeItem?.service_type === "parcel" && safeItem.parcel_details) {
+                    return {
+                        ...safeItem,
+                        parcel_details: ParcelModel.sanitizeParcelDetailsForViewer(safeItem.parcel_details, {
+                            isPassenger: false,
+                            isAssignedDriver: false
+                        })
+                    };
+                }
+                if (safeItem?.service_type === "freight" && safeItem.freight_details) {
+                    return {
+                        ...safeItem,
+                        freight_details: FreightModel.sanitizeFreightDetailsForViewer(safeItem.freight_details, {
+                            isPassenger: false,
+                            isAssignedDriver: false
+                        })
+                    };
+                }
+                return safeItem;
+            });
             return success(res, "Active incoming requests retrieved", requests);
         } catch (err) {
             return error(res, err.message, err.statusCode || 500);
@@ -929,12 +1780,71 @@ const RideController = {
                 return error(res, "Valid ride ID UUID is required", 400);
             }
 
-            const { otp } = req.body;
+            const existingRide = await RideModel.findById(rideId);
+            if (!existingRide) {
+                return error(res, "Ride not found", 404);
+            }
+
+            const { otp } = req.body || {};
+            const driverUserId = normalizeUuid(req.user.id);
+
+            if (existingRide.service_type === "parcel") {
+                const parcelStart = await ParcelModel.startParcelTrip(rideId, driverUserId, otp);
+                const safeRide = sanitizeRideForViewer(parcelStart.ride, driverUserId);
+                const safeParcel = ParcelModel.sanitizeParcelDetailsForViewer(parcelStart.parcel, {
+                    isPassenger: false,
+                    isAssignedDriver: true
+                });
+
+                notifyRideLifecycle({
+                    eventType: "ride_started",
+                    rideId,
+                    passengerUserId: parcelStart.ride.passenger_user_id,
+                    driverUserId,
+                    payload: { ride: safeRide, parcel_details: safeParcel }
+                });
+
+                return success(res, "Parcel picked up and delivery trip started.", {
+                    ...safeRide,
+                    parcel_details: safeParcel
+                });
+            }
+
+            if (existingRide.service_type === "freight") {
+                const { pickup_photo_url } = req.body || {};
+                if (pickup_photo_url !== undefined && pickup_photo_url !== null && String(pickup_photo_url).trim() !== "") {
+                    if (!isValidCloudinaryFreightUrl(String(pickup_photo_url).trim())) {
+                        return error(res, "pickup_photo_url must be a valid HTTPS Cloudinary image URL", 400);
+                    }
+                }
+                const freightStart = await FreightModel.startFreightTrip(rideId, driverUserId, {
+                    otp,
+                    pickup_photo_url: pickup_photo_url ? String(pickup_photo_url).trim() : null
+                });
+                const safeRide = sanitizeRideForViewer(freightStart.ride, driverUserId);
+                const safeFreight = FreightModel.sanitizeFreightDetailsForViewer(freightStart.freight, {
+                    isPassenger: false,
+                    isAssignedDriver: true
+                });
+
+                notifyRideLifecycle({
+                    eventType: "ride_started",
+                    rideId,
+                    passengerUserId: freightStart.ride.passenger_user_id,
+                    driverUserId,
+                    payload: { ride: safeRide, freight_details: safeFreight }
+                });
+
+                return success(res, "Freight cargo loaded and trip started.", {
+                    ...safeRide,
+                    freight_details: safeFreight
+                });
+            }
+
             if (!otp || !String(otp).trim()) {
                 return error(res, "Ride OTP or Parcel PIN is required to start trip", 400);
             }
 
-            const driverUserId = normalizeUuid(req.user.id);
             const started = await RideModel.startRide(rideId, driverUserId, String(otp).trim());
             const safeRide = sanitizeRideForViewer(started, driverUserId);
 
@@ -948,7 +1858,7 @@ const RideController = {
 
             return success(res, "Trip started successfully. Navigation in progress.", safeRide);
         } catch (err) {
-            return error(res, err.message, 400);
+            return error(res, err.message, err.statusCode || 400);
         }
     },
 
@@ -960,15 +1870,121 @@ const RideController = {
                 return error(res, "Valid ride ID UUID is required", 400);
             }
 
-            const { actual_distance_km, actual_duration_mins } = req.body;
-            const driverUserId = normalizeUuid(req.user.id);
-            const completed = await RideModel.completeRide(rideId, driverUserId, {
-                actual_distance_km,
-                actual_duration_mins
-            });
+            const existingRide = await RideModel.findById(rideId);
+            if (!existingRide) {
+                return error(res, "Ride not found", 404);
+            }
 
-            if (!completed) {
-                return error(res, "Cannot complete ride. Check trip status.", 400);
+            const { actual_distance_km, actual_duration_mins } = req.body || {};
+            const driverUserId = normalizeUuid(req.user.id);
+
+            let completed = null;
+            let completedParcelDetails = null;
+            let completedRentalDetails = null;
+            let completedFreightDetails = null;
+            if (existingRide.service_type === "parcel") {
+                const {
+                    delivery_otp,
+                    otp,
+                    proof_of_delivery_photo,
+                    recipient_confirmed_name,
+                    recipient_relationship,
+                    delivery_notes,
+                    pod_latitude,
+                    pod_longitude,
+                    cod_collected,
+                    cod_collected_amount
+                } = req.body || {};
+
+                if (proof_of_delivery_photo !== undefined && proof_of_delivery_photo !== null && String(proof_of_delivery_photo).trim() !== "") {
+                    if (!isValidCloudinaryPodUrl(String(proof_of_delivery_photo).trim())) {
+                        return error(res, "proof_of_delivery_photo must be a valid HTTPS Cloudinary image URL", 400);
+                    }
+                }
+
+                const parcelResult = await ParcelModel.completeParcelDelivery(rideId, driverUserId, {
+                    delivery_otp: delivery_otp !== undefined ? delivery_otp : otp,
+                    proof_of_delivery_photo,
+                    recipient_confirmed_name,
+                    recipient_relationship,
+                    delivery_notes,
+                    pod_latitude,
+                    pod_longitude,
+                    cod_collected,
+                    cod_collected_amount,
+                    actual_distance_km,
+                    actual_duration_mins
+                });
+                if (!parcelResult) {
+                    return error(res, "Cannot complete Parcel delivery. Check trip status.", 400);
+                }
+                completed = parcelResult.ride;
+                completedParcelDetails = ParcelModel.sanitizeParcelDetailsForViewer(parcelResult.parcel, {
+                    isPassenger: false,
+                    isAssignedDriver: true
+                });
+            } else if (existingRide.service_type === "rental") {
+                const rentalResult = await RentalModel.completeRentalTrip(rideId, driverUserId, {
+                    actual_distance_km,
+                    actual_duration_mins
+                });
+                if (!rentalResult) {
+                    return error(res, "Cannot complete Rental trip. Check trip status.", 400);
+                }
+                completed = rentalResult.ride;
+                completedRentalDetails = rentalResult.rental;
+            } else if (existingRide.service_type === "freight") {
+                const {
+                    delivery_otp,
+                    otp,
+                    proof_of_delivery_photo,
+                    recipient_confirmed_name,
+                    recipient_relationship,
+                    delivery_notes,
+                    pod_latitude,
+                    pod_longitude,
+                    cod_collected,
+                    cod_collected_amount,
+                    actual_waiting_mins
+                } = req.body || {};
+
+                if (proof_of_delivery_photo !== undefined && proof_of_delivery_photo !== null && String(proof_of_delivery_photo).trim() !== "") {
+                    if (!isValidCloudinaryFreightUrl(String(proof_of_delivery_photo).trim())) {
+                        return error(res, "proof_of_delivery_photo must be a valid HTTPS Cloudinary image URL", 400);
+                    }
+                }
+
+                const freightResult = await FreightModel.completeFreightDelivery(rideId, driverUserId, {
+                    delivery_otp: delivery_otp !== undefined ? delivery_otp : otp,
+                    proof_of_delivery_photo,
+                    recipient_confirmed_name,
+                    recipient_relationship,
+                    delivery_notes,
+                    pod_latitude,
+                    pod_longitude,
+                    cod_collected,
+                    cod_collected_amount,
+                    actual_waiting_mins,
+                    actual_distance_km,
+                    actual_duration_mins
+                });
+                if (!freightResult) {
+                    return error(res, "Cannot complete Freight delivery. Check trip status.", 400);
+                }
+                completed = freightResult.ride;
+                completedFreightDetails = FreightModel.sanitizeFreightDetailsForViewer(freightResult.freight, {
+                    isPassenger: false,
+                    isAssignedDriver: true
+                });
+            } else {
+                completed = await RideModel.completeRide(rideId, driverUserId, {
+                    actual_distance_km,
+                    actual_duration_mins
+                });
+
+                if (!completed) {
+                    return error(res, "Cannot complete ride. Check trip status.", 400);
+                }
             }
 
             if (identityDb.pool) {
@@ -1012,21 +2028,37 @@ const RideController = {
                 driverUserId,
                 payload: {
                     ride: safeRide,
+                    ...(completedParcelDetails ? { parcel_details: completedParcelDetails } : {}),
+                    ...(completedRentalDetails ? { rental_details: completedRentalDetails } : {}),
+                    ...(completedFreightDetails ? { freight_details: completedFreightDetails } : {}),
                     loyalty_points_awarded: loyaltyPointsAwarded,
                     commission_charged: commissionCharged,
                     settlement_status: settlementStatus
                 }
             });
 
-            return success(res, "Trip completed successfully. Ready to collect payment and rate passenger.", {
-                ...safeRide,
-                loyalty_points_awarded: loyaltyPointsAwarded,
-                commission_charged: commissionCharged,
-                settlement_status: settlementStatus,
-                ...(settlementError ? { settlement_error: settlementError } : {})
-            });
+            return success(
+                res,
+                completed.service_type === "parcel"
+                    ? "Parcel delivered successfully."
+                    : (completed.service_type === "rental"
+                        ? "Rental trip completed successfully."
+                        : (completed.service_type === "freight"
+                            ? "Freight cargo delivered successfully."
+                            : "Trip completed successfully. Ready to collect payment and rate passenger.")),
+                {
+                    ...safeRide,
+                    ...(completedParcelDetails ? { parcel_details: completedParcelDetails } : {}),
+                    ...(completedRentalDetails ? { rental_details: completedRentalDetails } : {}),
+                    ...(completedFreightDetails ? { freight_details: completedFreightDetails } : {}),
+                    loyalty_points_awarded: loyaltyPointsAwarded,
+                    commission_charged: commissionCharged,
+                    settlement_status: settlementStatus,
+                    ...(settlementError ? { settlement_error: settlementError } : {})
+                }
+            );
         } catch (err) {
-            return error(res, err.message, 500);
+            return error(res, err.message, err.statusCode || 500);
         }
     },
 
@@ -1047,9 +2079,21 @@ const RideController = {
             const cabIds = history
                 .filter((item) => item?.service_type === "cab")
                 .map((item) => item.id);
-            const [intercityMap, cabMap] = await Promise.all([
+            const parcelIds = history
+                .filter((item) => item?.service_type === "parcel")
+                .map((item) => item.id);
+            const rentalIds = history
+                .filter((item) => item?.service_type === "rental")
+                .map((item) => item.id);
+            const freightIds = history
+                .filter((item) => item?.service_type === "freight")
+                .map((item) => item.id);
+            const [intercityMap, cabMap, parcelMap, rentalMap, freightMap] = await Promise.all([
                 intercityIds.length ? VerticalModel.getCityToCityDetailsByRideIds(intercityIds) : Promise.resolve({}),
-                cabIds.length ? CabModel.getCabBookingDetailsByRideIds(cabIds) : Promise.resolve({})
+                cabIds.length ? CabModel.getCabBookingDetailsByRideIds(cabIds) : Promise.resolve({}),
+                parcelIds.length ? ParcelModel.getParcelDetailsByRideIds(parcelIds) : Promise.resolve({}),
+                rentalIds.length ? RentalModel.getRentalDetailsByRideIds(rentalIds) : Promise.resolve({}),
+                freightIds.length ? FreightModel.getFreightDetailsByRideIds(freightIds) : Promise.resolve({})
             ]);
             const sanitizedHistory = history.map((item) => {
                 const safeItem = sanitizeRideForViewer(item, req.user.id);
@@ -1063,6 +2107,34 @@ const RideController = {
                     return {
                         ...safeItem,
                         cab_details: cabMap[item.id] || null
+                    };
+                }
+                if (item?.service_type === "parcel") {
+                    const isPassenger = normalizeUuid(item.passenger_user_id) === normalizeUuid(req.user.id);
+                    const isAssignedDriver = Boolean(item.driver_user_id) && normalizeUuid(item.driver_user_id) === normalizeUuid(req.user.id);
+                    return {
+                        ...safeItem,
+                        parcel_details: ParcelModel.sanitizeParcelDetailsForViewer(parcelMap[item.id] || null, {
+                            isPassenger,
+                            isAssignedDriver
+                        })
+                    };
+                }
+                if (item?.service_type === "rental") {
+                    return {
+                        ...safeItem,
+                        rental_details: rentalMap[item.id] || null
+                    };
+                }
+                if (item?.service_type === "freight") {
+                    const isPassenger = normalizeUuid(item.passenger_user_id) === normalizeUuid(req.user.id);
+                    const isAssignedDriver = Boolean(item.driver_user_id) && normalizeUuid(item.driver_user_id) === normalizeUuid(req.user.id);
+                    return {
+                        ...safeItem,
+                        freight_details: FreightModel.sanitizeFreightDetailsForViewer(freightMap[item.id] || null, {
+                            isPassenger,
+                            isAssignedDriver
+                        })
                     };
                 }
                 return safeItem;

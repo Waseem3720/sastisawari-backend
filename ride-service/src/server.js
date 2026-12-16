@@ -10,6 +10,9 @@ const offerRoutes = require("./routes/offer.routes");
 const supportRoutes = require("./routes/support.routes");
 const cabRoutes = require("./routes/cab.routes");
 const intercityRoutes = require("./routes/intercity.routes");
+const parcelRoutes = require("./routes/parcel.routes");
+const rentalRoutes = require("./routes/rental.routes");
+const freightRoutes = require("./routes/freight.routes");
 const adminRoutes = require("./routes/admin.routes");
 const dashboardRoutes = require("./routes/dashboard.routes");
 const internalRoutes = require("./routes/internal.routes");
@@ -17,6 +20,9 @@ const errorHandler = require("./middleware/error.middleware");
 const SettlementModel = require("./models/settlement.model");
 const CabModel = require("./models/cab.model");
 const IntercityModel = require("./models/intercity.model");
+const ParcelModel = require("./models/parcel.model");
+const RentalModel = require("./models/rental.model");
+const FreightModel = require("./models/freight.model");
 const ServiceModel = require("./models/service.model");
 const settlementWorker = require("./workers/settlementWorker");
 
@@ -60,6 +66,9 @@ app.use(API_PREFIX, offerRoutes);
 app.use(API_PREFIX, supportRoutes);
 app.use(API_PREFIX, cabRoutes);
 app.use(API_PREFIX, intercityRoutes);
+app.use(API_PREFIX, parcelRoutes);
+app.use(API_PREFIX, rentalRoutes);
+app.use(API_PREFIX, freightRoutes);
 app.use(API_PREFIX, adminRoutes);
 app.use(API_PREFIX, dashboardRoutes);
 
@@ -71,6 +80,9 @@ const server = app.listen(PORT, () => {
     SettlementModel.ensureTable()
         .then(() => CabModel.ensureTables())
         .then(() => IntercityModel.ensureTables())
+        .then(() => ParcelModel.ensureTables())
+        .then(() => RentalModel.ensureTables())
+        .then(() => FreightModel.ensureTables())
         .then(() => ServiceModel.ensureDefaultServices())
         .then(() => settlementWorker.start())
         .catch((err) => {

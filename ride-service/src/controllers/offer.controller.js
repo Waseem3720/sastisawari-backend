@@ -7,6 +7,12 @@ const { isValidUuid, normalizeUuid } = require("../utils/validation");
 const { notifyOfferCreated, notifyOfferAccepted, notifyRideLifecycle } = require("../utils/notificationBridge");
 const { success, error } = require("../utils/response");
 
+function stripRideOtpFields(ride) {
+    if (!ride || typeof ride !== "object") return ride;
+    const { ride_start_otp, ...safeRide } = ride;
+    return safeRide;
+}
+
 const MAX_FARE_PKR = 10000000;
 
 const OfferController = {
@@ -63,7 +69,7 @@ const OfferController = {
                 driverUserId,
                 offer: enrichedOffer,
                 isAutoAccepted,
-                ride
+                ride: stripRideOtpFields(ride)
             });
 
             return success(
@@ -134,15 +140,20 @@ const OfferController = {
                 vehicle: enrichedOffer ? enrichedOffer.vehicle : null
             };
 
+            const safeResult = {
+                ...enrichedResult,
+                ride: stripRideOtpFields(result.ride)
+            };
+
             notifyOfferAccepted({
                 rideId,
                 passengerUserId,
                 driverUserId: result.ride.driver_user_id,
-                ride: result.ride,
+                ride: stripRideOtpFields(result.ride),
                 acceptedOffer: enrichedOffer
             });
 
-            return success(res, "Offer accepted! Captain assigned and on the way.", enrichedResult);
+            return success(res, "Offer accepted! Captain assigned and on the way.", safeResult);
         } catch (err) {
             return error(res, err.message, err.statusCode || 400);
         }

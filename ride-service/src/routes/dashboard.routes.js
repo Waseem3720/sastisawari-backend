@@ -31,7 +31,7 @@ const identityDb = auxPool(process.env.IDENTITY_DATABASE_URL, "identityDb");
 const paymentDb = auxPool(process.env.PAYMENT_DATABASE_URL, "paymentDb");
 
 // Dashboard resources jo ride-service ke paas hain ('services' explicit key-aware CRUD use karta hai).
-const GENERIC = ["offers", "dispatch/users", "rental/packages", "zones/zone", "zones/surge"];
+const GENERIC = ["offers", "dispatch/users", "zones/zone", "zones/surge"];
 
 (async () => {
     try {
@@ -529,6 +529,301 @@ Object.entries(BOOKING_TYPES).forEach(([slug, enumValue]) => {
                         pickup: row.pickup_address,
                         dropoff: row.destination_address,
                         paymentMethod: row.payment_method || "cash"
+                    };
+                });
+                return success(res, "Bookings retrieved", data);
+            }
+
+            if (slug === "parcel") {
+                const result = await db.query(
+                    `SELECT r.*,
+                            pbd.sender_name,
+                            pbd.sender_phone_masked,
+                            pbd.receiver_name,
+                            pbd.receiver_phone_masked,
+                            pbd.delivery_mode,
+                            pbd.weight_tier,
+                            pbd.weight_kg,
+                            pbd.item_category,
+                            pbd.is_fragile,
+                            pbd.receiver_pays,
+                            pbd.payment_responsibility,
+                            pbd.cod_amount,
+                            pbd.cod_collected,
+                            pbd.delivery_status,
+                            pbd.delivery_attempt_count,
+                            pbd.max_delivery_attempts,
+                            pbd.zone_name AS parcel_zone_name,
+                            pbd.recommended_fare AS parcel_recommended_fare,
+                            oz.name AS operational_zone_name
+                     FROM rides r
+                     LEFT JOIN parcel_booking_details pbd ON pbd.ride_id = r.id
+                     LEFT JOIN operational_zones oz ON oz.id = COALESCE(pbd.zone_id, r.zone_id)
+                     WHERE r.service_type = $1
+                     ORDER BY r.created_at DESC
+                     LIMIT $2`,
+                    [enumValue, limit]
+                );
+                const userIds = [];
+                for (const r of result.rows) {
+                    if (r.passenger_user_id) userIds.push(r.passenger_user_id);
+                    if (r.driver_user_id) userIds.push(r.driver_user_id);
+                }
+                const usersById = {};
+                const vehiclesByCode = {};
+                if (userIds.length > 0) {
+                    try {
+                        const uRes = await identityDb.query(
+                            "SELECT id, full_name FROM users WHERE id = ANY($1::uuid[])",
+                            [userIds]
+                        );
+                        for (const u of uRes.rows) {
+                            usersById[String(u.id).toLowerCase()] = u.full_name;
+                        }
+                    } catch { /* fallback cleanly when identity DB is unavailable */ }
+                }
+                try {
+                    const vtRes = await identityDb.query(
+                        "SELECT LOWER(TRIM(code)) AS code, title, max_weight_kg FROM vehicle_types"
+                    );
+                    for (const vt of vtRes.rows) {
+                        vehiclesByCode[vt.code] = vt;
+                    }
+                } catch { /* fallback cleanly when identity DB is unavailable */ }
+
+                const data = result.rows.map((row) => {
+                    const codeKey = row.vehicle_type_code ? String(row.vehicle_type_code).trim().toLowerCase() : "";
+                    const vt = codeKey ? vehiclesByCode[codeKey] : null;
+                    const weightTierLabel = row.weight_tier
+                        ? String(row.weight_tier).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+                        : "—";
+                    const deliveryStatusLabel = row.delivery_status
+                        ? String(row.delivery_status).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+                        : "Pending Pickup";
+                    const payerLabel = row.receiver_pays ? "Receiver (COD)" : "Sender";
+                    const pm = row.payment_method
+                        ? String(row.payment_method).replace(/\b\w/g, (c) => c.toUpperCase())
+                        : "Cash";
+                    return {
+                        ...row,
+                        orderId: row.order_id,
+                        date: row.created_at,
+                        customer: row.sender_name || (row.passenger_user_id && usersById[String(row.passenger_user_id).toLowerCase()]) || row.pickup_address,
+                        receiverName: row.receiver_name || "—",
+                        driver: (row.driver_user_id && usersById[String(row.driver_user_id).toLowerCase()]) || row.driver_user_id || "—",
+                        vehicle: vt?.title || (row.vehicle_type_code ? String(row.vehicle_type_code).replace(/\b\w/g, (c) => c.toUpperCase()) : "—"),
+                        weightTier: weightTierLabel,
+                        weightKg: row.weight_kg != null ? Number(row.weight_kg) : null,
+                        deliveryStatus: deliveryStatusLabel,
+                        payerLabel,
+                        zoneName: row.parcel_zone_name || row.operational_zone_name || "Default Citywide",
+                        recommendedFare: row.parcel_recommended_fare != null ? Number(row.parcel_recommended_fare) : null,
+                        total: row.agreed_fare ?? row.passenger_proposed_fare,
+                        rideStatus: String(row.status || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+                        paymentStatus: row.receiver_pays && !row.cod_collected && row.status !== "completed"
+                            ? "COD Pending"
+                            : (row.payment_status
+                                ? String(row.payment_status).replace(/\b\w/g, (c) => c.toUpperCase())
+                                : (row.status === "completed" ? "Paid" : "Pending")),
+                        serviceType: slug,
+                        pickup: row.pickup_address,
+                        dropoff: row.destination_address,
+                        paymentMethod: pm
+                    };
+                });
+                return success(res, "Bookings retrieved", data);
+            }
+
+            if (slug === "rental") {
+                const result = await db.query(
+                    `SELECT r.*,
+                            rbd.package_id,
+                            COALESCE(rbd.package_title, rp.title) AS package_title,
+                            rbd.with_driver,
+                            rbd.booked_hours,
+                            COALESCE(rbd.base_fare, rp.base_fare) AS package_base_fare,
+                            COALESCE(rbd.included_hours, rp.included_hours) AS package_included_hours,
+                            COALESCE(rbd.included_distance_km, rp.included_distance_km) AS package_included_distance_km,
+                            rbd.elapsed_hours,
+                            rbd.elapsed_distance_km,
+                            rbd.overtime_hours,
+                            rbd.extra_distance_km,
+                            rbd.overtime_surcharge
+                     FROM rides r
+                     LEFT JOIN rental_booking_details rbd ON rbd.ride_id = r.id
+                     LEFT JOIN rental_packages rp ON rp.id = rbd.package_id
+                     WHERE r.service_type = $1
+                     ORDER BY r.created_at DESC
+                     LIMIT $2`,
+                    [enumValue, limit]
+                );
+                const userIds = [];
+                for (const r of result.rows) {
+                    if (r.passenger_user_id) userIds.push(r.passenger_user_id);
+                    if (r.driver_user_id) userIds.push(r.driver_user_id);
+                }
+                const usersById = {};
+                const vehiclesByCode = {};
+                if (userIds.length > 0) {
+                    try {
+                        const uRes = await identityDb.query(
+                            "SELECT id, full_name FROM users WHERE id = ANY($1::uuid[])",
+                            [userIds]
+                        );
+                        for (const u of uRes.rows) {
+                            usersById[String(u.id).toLowerCase()] = u.full_name;
+                        }
+                    } catch { /* fallback cleanly when identity DB is unavailable */ }
+                }
+                try {
+                    const vtRes = await identityDb.query(
+                        "SELECT LOWER(TRIM(code)) AS code, title, seating_capacity FROM vehicle_types"
+                    );
+                    for (const vt of vtRes.rows) {
+                        vehiclesByCode[vt.code] = vt;
+                    }
+                } catch { /* fallback cleanly when identity DB is unavailable */ }
+
+                const data = result.rows.map((row) => {
+                    const codeKey = row.vehicle_type_code ? String(row.vehicle_type_code).trim().toLowerCase() : "";
+                    const vt = codeKey ? vehiclesByCode[codeKey] : null;
+                    const seatLabel = vt?.seating_capacity != null
+                        ? `${vt.seating_capacity} ${Number(vt.seating_capacity) === 1 ? "Seat" : "Seats"}`
+                        : "—";
+                    const driverMode = row.with_driver === false ? "Self-Drive" : "With Driver";
+                    const pm = row.payment_method
+                        ? String(row.payment_method).replace(/\b\w/g, (c) => c.toUpperCase())
+                        : "Cash";
+                    return {
+                        ...row,
+                        orderId: row.order_id,
+                        date: row.created_at,
+                        customer: (row.passenger_user_id && usersById[String(row.passenger_user_id).toLowerCase()]) || row.pickup_address,
+                        driver: (row.driver_user_id && usersById[String(row.driver_user_id).toLowerCase()]) || row.driver_user_id || "—",
+                        vehicle: vt?.title || (row.vehicle_type_code ? String(row.vehicle_type_code).replace(/\b\w/g, (c) => c.toUpperCase()) : "—"),
+                        capacity: seatLabel,
+                        vehicleCapacity: vt?.seating_capacity ?? null,
+                        package: row.package_title || (row.booked_hours ? `${row.booked_hours} hrs Package` : "—"),
+                        driverMode,
+                        total: row.agreed_fare ?? row.passenger_proposed_fare,
+                        rideStatus: String(row.status || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+                        paymentStatus: row.payment_status
+                            ? String(row.payment_status).replace(/\b\w/g, (c) => c.toUpperCase())
+                            : (row.status === "completed" ? "Paid" : "Pending"),
+                        serviceType: slug,
+                        pickup: row.pickup_address,
+                        dropoff: row.destination_address || "Open-ended / Return to Pickup",
+                        paymentMethod: pm
+                    };
+                });
+                return success(res, "Bookings retrieved", data);
+            }
+
+            if (slug === "freight") {
+                const result = await db.query(
+                    `SELECT r.*,
+                            fbd.vehicle_category,
+                            fbd.vehicle_base_charge,
+                            fbd.loaders_count,
+                            fbd.loaders_charge,
+                            fbd.cargo_description,
+                            fbd.cargo_type,
+                            fbd.weight_kg,
+                            fbd.dimensions_cm,
+                            fbd.packages_count,
+                            fbd.pickup_urgency,
+                            fbd.closed_body_required,
+                            fbd.passenger_assist_ride,
+                            fbd.sender_name,
+                            fbd.receiver_name,
+                            fbd.receiver_pays,
+                            fbd.cod_amount,
+                            fbd.cod_collected,
+                            fbd.freight_status,
+                            fbd.zone_name AS freight_zone_name,
+                            fbd.recommended_fare AS freight_recommended_fare,
+                            oz.name AS operational_zone_name
+                     FROM rides r
+                     LEFT JOIN freight_booking_details fbd ON fbd.ride_id = r.id
+                     LEFT JOIN operational_zones oz ON oz.id = COALESCE(fbd.zone_id, r.zone_id)
+                     WHERE r.service_type = $1
+                     ORDER BY r.created_at DESC
+                     LIMIT $2`,
+                    [enumValue, limit]
+                );
+                const userIds = [];
+                for (const r of result.rows) {
+                    if (r.passenger_user_id) userIds.push(r.passenger_user_id);
+                    if (r.driver_user_id) userIds.push(r.driver_user_id);
+                }
+                const usersById = {};
+                const vehiclesByCode = {};
+                if (userIds.length > 0) {
+                    try {
+                        const uRes = await identityDb.query(
+                            "SELECT id, full_name FROM users WHERE id = ANY($1::uuid[])",
+                            [userIds]
+                        );
+                        for (const u of uRes.rows) {
+                            usersById[String(u.id).toLowerCase()] = u.full_name;
+                        }
+                    } catch { /* fallback cleanly when identity DB is unavailable */ }
+                }
+                try {
+                    const vtRes = await identityDb.query(
+                        "SELECT LOWER(TRIM(code)) AS code, title, max_weight_kg FROM vehicle_types"
+                    );
+                    for (const vt of vtRes.rows) {
+                        vehiclesByCode[vt.code] = vt;
+                    }
+                } catch { /* fallback cleanly when identity DB is unavailable */ }
+
+                const data = result.rows.map((row) => {
+                    const codeKey = row.vehicle_type_code ? String(row.vehicle_type_code).trim().toLowerCase() : "";
+                    const catKey = row.vehicle_category ? String(row.vehicle_category).trim().toLowerCase() : "";
+                    const vt = (codeKey && vehiclesByCode[codeKey]) || (catKey && vehiclesByCode[catKey]) || null;
+                    const categoryLabel = vt?.title
+                        || String(row.vehicle_category || row.vehicle_type_code || "—")
+                            .replace(/_/g, " ")
+                            .replace(/\b\w/g, (c) => c.toUpperCase());
+                    const loadersNum = Number(row.loaders_count ?? 0);
+                    const loadersLabel = `${loadersNum} ${loadersNum === 1 ? "Loader" : "Loaders"}`;
+                    const freightStatusLabel = row.freight_status
+                        ? String(row.freight_status).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+                        : "Pending Pickup";
+                    const payerLabel = row.receiver_pays ? "Receiver Pays (COD)" : "Sender Pays";
+                    const pm = row.payment_method
+                        ? String(row.payment_method).replace(/\b\w/g, (c) => c.toUpperCase())
+                        : "Cash";
+                    return {
+                        ...row,
+                        orderId: row.order_id,
+                        date: row.created_at,
+                        customer: row.sender_name || (row.passenger_user_id && usersById[String(row.passenger_user_id).toLowerCase()]) || row.pickup_address,
+                        receiverName: row.receiver_name || "—",
+                        driver: (row.driver_user_id && usersById[String(row.driver_user_id).toLowerCase()]) || row.driver_user_id || "—",
+                        vehicle: categoryLabel,
+                        vehicleCharge: row.vehicle_base_charge != null ? Number(row.vehicle_base_charge) : null,
+                        loaders: loadersLabel,
+                        loaderCharge: row.loaders_charge != null ? Number(row.loaders_charge) : 0,
+                        weightKg: row.weight_kg != null ? `${Number(row.weight_kg)} kg` : "—",
+                        cargo: row.cargo_description || "—",
+                        freightStatus: freightStatusLabel,
+                        payerLabel,
+                        zoneName: row.freight_zone_name || row.operational_zone_name || "Default Citywide",
+                        recommendedFare: row.freight_recommended_fare != null ? Number(row.freight_recommended_fare) : null,
+                        total: row.agreed_fare ?? row.passenger_proposed_fare,
+                        rideStatus: String(row.status || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+                        paymentStatus: row.receiver_pays && !row.cod_collected && row.status !== "completed"
+                            ? "COD Pending"
+                            : (row.payment_status
+                                ? String(row.payment_status).replace(/\b\w/g, (c) => c.toUpperCase())
+                                : (row.status === "completed" ? "Paid" : "Pending")),
+                        serviceType: slug,
+                        pickup: row.pickup_address,
+                        drop: row.destination_address,
+                        dropoff: row.destination_address,
+                        paymentMethod: pm
                     };
                 });
                 return success(res, "Bookings retrieved", data);

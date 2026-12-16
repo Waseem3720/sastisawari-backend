@@ -43,13 +43,13 @@ EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 DO $$ BEGIN
     CREATE TYPE parcel_weight_tier_enum AS ENUM (
-        'small_5kg', 'medium_15kg', 'large_20kg'
+        'small_5kg', 'medium_15kg', 'large_20kg', 'heavy_30kg'
     );
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 DO $$ BEGIN
     CREATE TYPE freight_vehicle_enum AS ENUM (
-        'rickshaw_xs', 'small_truck_s', 'medium_truck_m', 'large_truck_l', 'closed_truck'
+        'rickshaw_xs', 'small_truck_s', 'medium_truck_m', 'large_truck_l', 'closed_truck', 'heavy_truck_l'
     );
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
@@ -295,69 +295,69 @@ CREATE TABLE IF NOT EXISTS city_to_city_details (
 );
 
 -- =====================================================================
--- 5. Rental Booking Specific Details & Packages
+-- 5. Rental Booking Specific Details, Packages & Settings
 -- =====================================================================
+CREATE TABLE IF NOT EXISTS rental_settings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    singleton_key VARCHAR(20) UNIQUE NOT NULL DEFAULT 'default',
+    service_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    bidding_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    search_timer_seconds INT NOT NULL DEFAULT 120 CHECK (search_timer_seconds >= 15 AND search_timer_seconds <= 3600),
+    min_booked_hours INT NOT NULL DEFAULT 1 CHECK (min_booked_hours >= 1 AND min_booked_hours <= 168),
+    max_booked_hours INT NOT NULL DEFAULT 24 CHECK (max_booked_hours >= 1 AND max_booked_hours <= 720),
+    overtime_grace_minutes INT NOT NULL DEFAULT 10 CHECK (overtime_grace_minutes >= 0 AND overtime_grace_minutes <= 120),
+    default_min_bid_below_percent NUMERIC(5, 2) NOT NULL DEFAULT 10.00 CHECK (default_min_bid_below_percent >= 0 AND default_min_bid_below_percent <= 100),
+    allow_with_driver BOOLEAN NOT NULL DEFAULT TRUE,
+    allow_self_drive BOOLEAN NOT NULL DEFAULT FALSE,
+    require_destination_address BOOLEAN NOT NULL DEFAULT FALSE,
+    cancellation_free_window_mins INT NOT NULL DEFAULT 60 CHECK (cancellation_free_window_mins >= 0),
+    advance_booking_min_minutes INT NOT NULL DEFAULT 0 CHECK (advance_booking_min_minutes >= 0),
+    allowed_vehicle_codes JSONB NOT NULL DEFAULT '["rikshaw","car","premium"]'::jsonb,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS rental_packages (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     title VARCHAR(100) NOT NULL,                  -- '4 Hours / 40 KM'
+    description TEXT,
     vehicle_type_code VARCHAR(30) NOT NULL,
     base_fare NUMERIC(10, 2) NOT NULL,
     included_hours INT NOT NULL,
     included_distance_km INT NOT NULL,
     extra_km_fare NUMERIC(10, 2) NOT NULL,
     extra_hour_fare NUMERIC(10, 2) NOT NULL,
+    with_driver_available BOOLEAN NOT NULL DEFAULT TRUE,
+    self_drive_available BOOLEAN NOT NULL DEFAULT FALSE,
     is_active BOOLEAN DEFAULT TRUE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_rental_packages_vehicle_active
+    ON rental_packages (LOWER(TRIM(vehicle_type_code)), is_active);
 
 CREATE TABLE IF NOT EXISTS rental_booking_details (
     ride_id UUID PRIMARY KEY REFERENCES rides(id) ON DELETE CASCADE,
     package_id UUID NOT NULL REFERENCES rental_packages(id) ON DELETE RESTRICT,
+    package_title VARCHAR(100),
     with_driver BOOLEAN DEFAULT TRUE,
     booked_hours INT NOT NULL,
+    base_fare NUMERIC(10, 2),
+    included_hours INT,
+    included_distance_km INT,
+    extra_km_fare NUMERIC(10, 2),
+    extra_hour_fare NUMERIC(10, 2),
+    recommended_fare NUMERIC(10, 2),
+    min_allowed_fare NUMERIC(10, 2),
+    fare_breakdown JSONB,
     elapsed_hours NUMERIC(6, 2) DEFAULT 0.00,
     elapsed_distance_km NUMERIC(8, 2) DEFAULT 0.00,
     overtime_hours NUMERIC(6, 2) DEFAULT 0.00,
     extra_distance_km NUMERIC(8, 2) DEFAULT 0.00,
-    overtime_surcharge NUMERIC(10, 2) DEFAULT 0.00
+    overtime_surcharge NUMERIC(10, 2) DEFAULT 0.00,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
--- =====================================================================
--- 6. Courier (Parcel) Specific Details
--- =====================================================================
-CREATE TABLE IF NOT EXISTS parcel_booking_details (
-    ride_id UUID PRIMARY KEY REFERENCES rides(id) ON DELETE CASCADE,
-    sender_name VARCHAR(100) NOT NULL,
-    sender_phone_masked VARCHAR(20) NOT NULL,
-    receiver_name VARCHAR(100) NOT NULL,
-    receiver_phone_masked VARCHAR(20) NOT NULL,
-    delivery_mode VARCHAR(20) NOT NULL,           -- 'to_door', 'to_building'
-    weight_tier parcel_weight_tier_enum NOT NULL,
-    item_category VARCHAR(100) NOT NULL,          -- Food, Documents, Electronics, Clothes, Pharmacy
-    confirmation_pin VARCHAR(4) NOT NULL,         -- Mandatory 4-digit handover PIN
-    receiver_pays BOOLEAN DEFAULT FALSE,
-    proof_of_delivery_photo VARCHAR(500)
-);
-
--- =====================================================================
--- 7. Freight Logistics Specific Details
--- =====================================================================
-CREATE TABLE IF NOT EXISTS freight_booking_details (
-    ride_id UUID PRIMARY KEY REFERENCES rides(id) ON DELETE CASCADE,
-    vehicle_category freight_vehicle_enum NOT NULL,
-    vehicle_base_charge NUMERIC(10, 2) NOT NULL,
-    loaders_count INT DEFAULT 0,                  -- 0, 1, or 2 loaders
-    loaders_charge NUMERIC(10, 2) DEFAULT 0.00,
-    cargo_description TEXT NOT NULL,
-    cargo_photo_url VARCHAR(500),
-    pickup_urgency VARCHAR(30) NOT NULL,          -- 'within_20_mins', 'within_1_hour', 'scheduled'
-    closed_body_required BOOLEAN DEFAULT FALSE,
-    passenger_assist_ride BOOLEAN DEFAULT FALSE   -- +1 passenger ride along
-);
-
--- =====================================================================
--- 8. Operational Business Zones & Geofencing
--- =====================================================================
 CREATE TABLE IF NOT EXISTS operational_zones (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name VARCHAR(100) UNIQUE NOT NULL,            -- 'Lahore Metro', 'Karachi South', 'Islamabad Capital'
@@ -367,6 +367,297 @@ CREATE TABLE IF NOT EXISTS operational_zones (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
+-- =====================================================================
+-- 6. Courier (Parcel) Specific Details, Pricing & Settings
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS parcel_settings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    singleton_key VARCHAR(20) UNIQUE NOT NULL DEFAULT 'default',
+    service_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    bidding_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    search_timer_seconds INT NOT NULL DEFAULT 120 CHECK (search_timer_seconds >= 15),
+    pickup_otp_required BOOLEAN NOT NULL DEFAULT FALSE,
+    delivery_otp_required BOOLEAN NOT NULL DEFAULT TRUE,
+    pod_photo_required BOOLEAN NOT NULL DEFAULT FALSE,
+    otp_max_attempts INT NOT NULL DEFAULT 5 CHECK (otp_max_attempts >= 1 AND otp_max_attempts <= 20),
+    otp_lockout_minutes INT NOT NULL DEFAULT 15 CHECK (otp_lockout_minutes >= 1 AND otp_lockout_minutes <= 1440),
+    to_door_fee NUMERIC(10, 2) NOT NULL DEFAULT 30.00 CHECK (to_door_fee >= 0),
+    to_building_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (to_building_fee >= 0),
+    fragile_surcharge NUMERIC(10, 2) NOT NULL DEFAULT 50.00 CHECK (fragile_surcharge >= 0),
+    insurance_percent NUMERIC(5, 2) NOT NULL DEFAULT 1.00 CHECK (insurance_percent >= 0 AND insurance_percent <= 50),
+    max_declared_value NUMERIC(10, 2) NOT NULL DEFAULT 100000.00 CHECK (max_declared_value >= 0),
+    receiver_pays_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    cod_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (cod_fee >= 0),
+    max_delivery_attempts INT NOT NULL DEFAULT 2 CHECK (max_delivery_attempts >= 1 AND max_delivery_attempts <= 10),
+    retry_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (retry_fee >= 0),
+    return_to_sender_fee_percent NUMERIC(5, 2) NOT NULL DEFAULT 50.00 CHECK (return_to_sender_fee_percent >= 0 AND return_to_sender_fee_percent <= 200),
+    return_to_sender_min_fee NUMERIC(10, 2) NOT NULL DEFAULT 50.00 CHECK (return_to_sender_min_fee >= 0),
+    default_min_bid_below_percent NUMERIC(5, 2) NOT NULL DEFAULT 10.00 CHECK (default_min_bid_below_percent >= 0 AND default_min_bid_below_percent <= 100),
+    night_surcharge_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    night_start_hour INT NOT NULL DEFAULT 22 CHECK (night_start_hour >= 0 AND night_start_hour <= 23),
+    night_end_hour INT NOT NULL DEFAULT 5 CHECK (night_end_hour >= 0 AND night_end_hour <= 23),
+    allowed_vehicle_codes JSONB NOT NULL DEFAULT '["bike","rikshaw","car"]'::jsonb,
+    weight_tiers JSONB NOT NULL DEFAULT '[
+        {"code":"small_5kg","label":"Small (Up to 5 kg)","max_kg":5,"surcharge":0,"is_active":true},
+        {"code":"medium_15kg","label":"Medium (5–15 kg)","max_kg":15,"surcharge":60,"is_active":true},
+        {"code":"large_20kg","label":"Large (15–20 kg)","max_kg":20,"surcharge":120,"is_active":true},
+        {"code":"heavy_30kg","label":"Heavy (20–30 kg)","max_kg":30,"surcharge":220,"is_active":true}
+    ]'::jsonb,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS parcel_vehicle_fares (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    vehicle_type_code VARCHAR(30) UNIQUE NOT NULL,
+    base_fare NUMERIC(10, 2) NOT NULL DEFAULT 80.00 CHECK (base_fare >= 0),
+    min_distance_km NUMERIC(8, 2) NOT NULL DEFAULT 3.00 CHECK (min_distance_km >= 0),
+    min_fare NUMERIC(10, 2) NOT NULL DEFAULT 120.00 CHECK (min_fare >= 0),
+    per_km_rate NUMERIC(10, 2) NOT NULL DEFAULT 25.00 CHECK (per_km_rate >= 0),
+    per_minute_rate NUMERIC(10, 2) NOT NULL DEFAULT 2.00 CHECK (per_minute_rate >= 0),
+    night_surcharge_flat NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (night_surcharge_flat >= 0),
+    max_weight_kg_override NUMERIC(8, 2) CHECK (max_weight_kg_override IS NULL OR max_weight_kg_override > 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS parcel_zone_fares (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    zone_id UUID NOT NULL REFERENCES operational_zones(id) ON DELETE CASCADE,
+    vehicle_type_code VARCHAR(30) NOT NULL,
+    base_fare NUMERIC(10, 2) NOT NULL DEFAULT 80.00 CHECK (base_fare >= 0),
+    min_distance_km NUMERIC(8, 2) NOT NULL DEFAULT 3.00 CHECK (min_distance_km >= 0),
+    min_fare NUMERIC(10, 2) NOT NULL DEFAULT 120.00 CHECK (min_fare >= 0),
+    per_km_rate NUMERIC(10, 2) NOT NULL DEFAULT 25.00 CHECK (per_km_rate >= 0),
+    per_minute_rate NUMERIC(10, 2) NOT NULL DEFAULT 2.00 CHECK (per_minute_rate >= 0),
+    night_surcharge_flat NUMERIC(10, 2) NOT NULL DEFAULT 0.00 CHECK (night_surcharge_flat >= 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_parcel_zone_vehicle_fare UNIQUE (zone_id, vehicle_type_code)
+);
+
+CREATE TABLE IF NOT EXISTS parcel_booking_details (
+    ride_id UUID PRIMARY KEY REFERENCES rides(id) ON DELETE CASCADE,
+    sender_name VARCHAR(100) NOT NULL,
+    sender_phone_masked VARCHAR(20) NOT NULL,
+    receiver_name VARCHAR(100) NOT NULL,
+    receiver_phone_masked VARCHAR(20) NOT NULL,
+    delivery_mode VARCHAR(20) NOT NULL,           -- 'to_door', 'to_building'
+    weight_tier parcel_weight_tier_enum NOT NULL,
+    item_category VARCHAR(100) NOT NULL,          -- Food, Documents, Electronics, Clothes, Pharmacy
+    confirmation_pin VARCHAR(4) NOT NULL,         -- Mandatory 4-digit delivery handover PIN
+    receiver_pays BOOLEAN DEFAULT FALSE,
+    proof_of_delivery_photo VARCHAR(500),
+    weight_kg NUMERIC(8, 2),
+    dimensions_cm VARCHAR(60),
+    parcel_description TEXT,
+    is_fragile BOOLEAN NOT NULL DEFAULT FALSE,
+    declared_value NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    insurance_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    delivery_instructions TEXT,
+    zone_id UUID REFERENCES operational_zones(id) ON DELETE SET NULL,
+    zone_name VARCHAR(100),
+    pricing_source VARCHAR(30) NOT NULL DEFAULT 'vehicle_default',
+    recommended_fare NUMERIC(10, 2),
+    min_allowed_fare NUMERIC(10, 2),
+    fare_breakdown JSONB,
+    payment_responsibility VARCHAR(20) NOT NULL DEFAULT 'sender',
+    cod_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    cod_collected BOOLEAN NOT NULL DEFAULT FALSE,
+    cod_collected_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    cod_collected_at TIMESTAMP WITH TIME ZONE,
+    pickup_otp_required BOOLEAN NOT NULL DEFAULT FALSE,
+    pickup_verified_at TIMESTAMP WITH TIME ZONE,
+    pickup_otp_failed_attempts INT NOT NULL DEFAULT 0,
+    pickup_otp_locked_until TIMESTAMP WITH TIME ZONE,
+    delivery_otp_required BOOLEAN NOT NULL DEFAULT TRUE,
+    delivery_verified_at TIMESTAMP WITH TIME ZONE,
+    delivery_otp_failed_attempts INT NOT NULL DEFAULT 0,
+    delivery_otp_locked_until TIMESTAMP WITH TIME ZONE,
+    pod_required BOOLEAN NOT NULL DEFAULT FALSE,
+    pod_uploaded_at TIMESTAMP WITH TIME ZONE,
+    pod_latitude NUMERIC(10, 7),
+    pod_longitude NUMERIC(10, 7),
+    recipient_confirmed_name VARCHAR(100),
+    recipient_relationship VARCHAR(50),
+    delivery_notes TEXT,
+    delivery_status VARCHAR(30) NOT NULL DEFAULT 'pending_pickup',
+    delivery_attempt_count INT NOT NULL DEFAULT 0,
+    max_delivery_attempts INT NOT NULL DEFAULT 2,
+    failed_reason TEXT,
+    failed_at TIMESTAMP WITH TIME ZONE,
+    next_retry_at TIMESTAMP WITH TIME ZONE,
+    return_initiated_at TIMESTAMP WITH TIME ZONE,
+    return_completed_at TIMESTAMP WITH TIME ZONE,
+    return_fare NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    return_otp VARCHAR(4),
+    return_otp_failed_attempts INT NOT NULL DEFAULT 0,
+    return_otp_locked_until TIMESTAMP WITH TIME ZONE,
+    return_confirmed_to VARCHAR(100),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_parcel_booking_delivery_status
+    ON parcel_booking_details(delivery_status);
+
+-- =====================================================================
+-- 7. Freight Logistics Specific Details
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS freight_settings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    singleton_key VARCHAR(20) UNIQUE NOT NULL DEFAULT 'default',
+    service_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    bidding_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    fixed_price_auto_accept BOOLEAN NOT NULL DEFAULT FALSE,
+    search_timer_seconds INT NOT NULL DEFAULT 120,
+    advance_booking_min_minutes INT NOT NULL DEFAULT 0,
+    pickup_otp_required BOOLEAN NOT NULL DEFAULT FALSE,
+    pickup_photo_required BOOLEAN NOT NULL DEFAULT FALSE,
+    delivery_otp_required BOOLEAN NOT NULL DEFAULT TRUE,
+    pod_photo_required BOOLEAN NOT NULL DEFAULT FALSE,
+    otp_max_attempts INT NOT NULL DEFAULT 5,
+    otp_lockout_minutes INT NOT NULL DEFAULT 15,
+    max_loaders INT NOT NULL DEFAULT 4,
+    loader_rate_per_person NUMERIC(10, 2) NOT NULL DEFAULT 500.00,
+    closed_body_surcharge NUMERIC(10, 2) NOT NULL DEFAULT 400.00,
+    passenger_assist_fee NUMERIC(10, 2) NOT NULL DEFAULT 300.00,
+    extra_stop_fee NUMERIC(10, 2) NOT NULL DEFAULT 250.00,
+    waiting_free_minutes INT NOT NULL DEFAULT 15,
+    waiting_charge_per_min NUMERIC(10, 2) NOT NULL DEFAULT 15.00,
+    fragile_surcharge NUMERIC(10, 2) NOT NULL DEFAULT 200.00,
+    insurance_percent NUMERIC(5, 2) NOT NULL DEFAULT 1.00,
+    max_declared_value NUMERIC(12, 2) NOT NULL DEFAULT 500000.00,
+    max_weight_kg NUMERIC(10, 2) NOT NULL DEFAULT 10000.00,
+    receiver_pays_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    cod_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    max_delivery_attempts INT NOT NULL DEFAULT 2,
+    retry_fee NUMERIC(10, 2) NOT NULL DEFAULT 300.00,
+    return_to_origin_fee_percent NUMERIC(5, 2) NOT NULL DEFAULT 50.00,
+    return_to_origin_min_fee NUMERIC(10, 2) NOT NULL DEFAULT 300.00,
+    default_min_bid_below_percent NUMERIC(5, 2) NOT NULL DEFAULT 10.00,
+    night_surcharge_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    night_start_hour INT NOT NULL DEFAULT 22,
+    night_end_hour INT NOT NULL DEFAULT 5,
+    allowed_vehicle_codes JSONB NOT NULL DEFAULT '["rickshaw_xs","small_truck_s","medium_truck_m","large_truck_l","closed_truck"]'::jsonb,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS freight_vehicle_fares (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    vehicle_type_code VARCHAR(30) UNIQUE NOT NULL,
+    base_fare NUMERIC(10, 2) NOT NULL DEFAULT 1200.00,
+    min_distance_km NUMERIC(8, 2) NOT NULL DEFAULT 5.00,
+    min_fare NUMERIC(10, 2) NOT NULL DEFAULT 1500.00,
+    per_km_rate NUMERIC(10, 2) NOT NULL DEFAULT 80.00,
+    per_minute_rate NUMERIC(10, 2) NOT NULL DEFAULT 5.00,
+    loader_rate_per_person NUMERIC(10, 2) NOT NULL DEFAULT 500.00,
+    closed_body_surcharge NUMERIC(10, 2) NOT NULL DEFAULT 400.00,
+    night_surcharge_flat NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    max_weight_kg_override NUMERIC(10, 2),
+    max_volume_cbm NUMERIC(8, 2),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS freight_zone_fares (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    zone_id UUID NOT NULL REFERENCES operational_zones(id) ON DELETE CASCADE,
+    vehicle_type_code VARCHAR(30) NOT NULL,
+    base_fare NUMERIC(10, 2) NOT NULL DEFAULT 1200.00,
+    min_distance_km NUMERIC(8, 2) NOT NULL DEFAULT 5.00,
+    min_fare NUMERIC(10, 2) NOT NULL DEFAULT 1500.00,
+    per_km_rate NUMERIC(10, 2) NOT NULL DEFAULT 80.00,
+    per_minute_rate NUMERIC(10, 2) NOT NULL DEFAULT 5.00,
+    loader_rate_per_person NUMERIC(10, 2) NOT NULL DEFAULT 500.00,
+    closed_body_surcharge NUMERIC(10, 2) NOT NULL DEFAULT 400.00,
+    night_surcharge_flat NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_freight_zone_vehicle_fare UNIQUE (zone_id, vehicle_type_code)
+);
+
+CREATE TABLE IF NOT EXISTS freight_booking_details (
+    ride_id UUID PRIMARY KEY REFERENCES rides(id) ON DELETE CASCADE,
+    vehicle_category freight_vehicle_enum NOT NULL,
+    vehicle_base_charge NUMERIC(10, 2) NOT NULL,
+    loaders_count INT DEFAULT 0,                  -- 0..N loaders
+    loaders_charge NUMERIC(10, 2) DEFAULT 0.00,
+    cargo_description TEXT NOT NULL,
+    cargo_photo_url VARCHAR(500),
+    pickup_urgency VARCHAR(30) NOT NULL,          -- 'within_20_mins', 'within_1_hour', 'scheduled'
+    closed_body_required BOOLEAN DEFAULT FALSE,
+    passenger_assist_ride BOOLEAN DEFAULT FALSE,  -- +1 passenger ride along
+    cargo_type VARCHAR(80),
+    weight_kg NUMERIC(10, 2),
+    dimensions_cm VARCHAR(60),
+    packages_count INT NOT NULL DEFAULT 1,
+    is_fragile BOOLEAN NOT NULL DEFAULT FALSE,
+    declared_value NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    insurance_requested BOOLEAN NOT NULL DEFAULT FALSE,
+    special_instructions TEXT,
+    sender_name VARCHAR(100),
+    sender_phone_masked VARCHAR(25),
+    receiver_name VARCHAR(100),
+    receiver_phone_masked VARCHAR(25),
+    receiver_pays BOOLEAN NOT NULL DEFAULT FALSE,
+    payment_responsibility VARCHAR(20) NOT NULL DEFAULT 'sender',
+    cod_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    cod_collected BOOLEAN NOT NULL DEFAULT FALSE,
+    cod_collected_amount NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    cod_collected_at TIMESTAMP WITH TIME ZONE,
+    zone_id UUID REFERENCES operational_zones(id) ON DELETE SET NULL,
+    zone_name VARCHAR(100),
+    pricing_source VARCHAR(30) NOT NULL DEFAULT 'vehicle_default',
+    recommended_fare NUMERIC(10, 2),
+    min_allowed_fare NUMERIC(10, 2),
+    extra_stops_charge NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    closed_body_surcharge NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    passenger_assist_charge NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    waiting_charge_per_min NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    actual_waiting_mins INT NOT NULL DEFAULT 0,
+    waiting_surcharge NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    fare_breakdown JSONB,
+    pickup_otp_required BOOLEAN NOT NULL DEFAULT FALSE,
+    pickup_verified_at TIMESTAMP WITH TIME ZONE,
+    pickup_otp_failed_attempts INT NOT NULL DEFAULT 0,
+    pickup_otp_locked_until TIMESTAMP WITH TIME ZONE,
+    pickup_photo_required BOOLEAN NOT NULL DEFAULT FALSE,
+    pickup_photo_url VARCHAR(500),
+    delivery_otp_required BOOLEAN NOT NULL DEFAULT TRUE,
+    confirmation_pin VARCHAR(4),
+    delivery_verified_at TIMESTAMP WITH TIME ZONE,
+    delivery_otp_failed_attempts INT NOT NULL DEFAULT 0,
+    delivery_otp_locked_until TIMESTAMP WITH TIME ZONE,
+    pod_photo_required BOOLEAN NOT NULL DEFAULT FALSE,
+    pod_photo_url VARCHAR(500),
+    pod_uploaded_at TIMESTAMP WITH TIME ZONE,
+    pod_latitude NUMERIC(10, 7),
+    pod_longitude NUMERIC(10, 7),
+    recipient_confirmed_name VARCHAR(100),
+    recipient_relationship VARCHAR(50),
+    delivery_notes TEXT,
+    freight_status VARCHAR(35) NOT NULL DEFAULT 'pending_pickup',
+    delivery_attempt_count INT NOT NULL DEFAULT 0,
+    max_delivery_attempts INT NOT NULL DEFAULT 2,
+    failed_reason TEXT,
+    failed_at TIMESTAMP WITH TIME ZONE,
+    next_retry_at TIMESTAMP WITH TIME ZONE,
+    return_initiated_at TIMESTAMP WITH TIME ZONE,
+    return_completed_at TIMESTAMP WITH TIME ZONE,
+    return_fare NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+    return_otp VARCHAR(4),
+    return_otp_failed_attempts INT NOT NULL DEFAULT 0,
+    return_otp_locked_until TIMESTAMP WITH TIME ZONE,
+    return_confirmed_to VARCHAR(100),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- =====================================================================
+-- 8. Operational Business Zones & Geofencing (Zone Table Defined Above)
+-- =====================================================================
 CREATE TABLE IF NOT EXISTS zone_fare_configs (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     zone_id UUID NOT NULL REFERENCES operational_zones(id) ON DELETE CASCADE,

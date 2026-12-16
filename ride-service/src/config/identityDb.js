@@ -250,6 +250,8 @@ async function findDriverActiveVehicle(userId) {
                     vt.code AS vehicle_type_code,
                     vt.title AS vehicle_type_title,
                     vt.seating_capacity,
+                    vt.max_weight_kg,
+                    vt.luggage_capacity_bags,
                     vt.is_active AS vehicle_type_active
              FROM driver_profiles dp
              JOIN driver_vehicles dv ON dv.driver_profile_id = dp.id AND dv.is_active_vehicle = TRUE
