@@ -208,17 +208,59 @@ router.get("/admin/dashboard/stats", adminAuthMiddleware, async (req, res) => {
 // GET /api/v1/admin/dashboard/monthly-earnings
 router.get("/admin/dashboard/monthly-earnings", adminAuthMiddleware, async (req, res) => {
     try {
+        let filterYear = null;
+        if (req.query.year !== undefined && req.query.year !== "") {
+            const parsedYear = Number(req.query.year);
+            if (!Number.isInteger(parsedYear) || parsedYear < 2000 || parsedYear > 2100) {
+                return error(res, "year must be a valid 4-digit calendar year", 400);
+            }
+            filterYear = parsedYear;
+        }
+
         const result = await db.query(
-            `SELECT to_char(date_trunc('month', completed_at), 'Mon YY') AS month,
-                    coalesce(sum(agreed_fare), 0) AS value
-             FROM rides
-             WHERE status = 'completed' AND completed_at IS NOT NULL
-             GROUP BY date_trunc('month', completed_at)
-             ORDER BY date_trunc('month', completed_at) ASC`
+            `WITH bounds AS (
+                SELECT date_trunc('year', MIN(completed_at)) AS first_year_start,
+                       (GREATEST(
+                           date_trunc('year', MAX(completed_at)),
+                           date_trunc('year', CURRENT_TIMESTAMP)
+                       ) + interval '11 months') AS last_month_start
+                FROM rides
+                WHERE status = 'completed' AND completed_at IS NOT NULL
+            ),
+            months AS (
+                SELECT generate_series(first_year_start, last_month_start, interval '1 month') AS month_start
+                FROM bounds
+                WHERE first_year_start IS NOT NULL
+            ),
+            agg AS (
+                SELECT date_trunc('month', completed_at) AS month_start,
+                       count(*)::int AS rides,
+                       coalesce(sum(agreed_fare), 0) AS value
+                FROM rides
+                WHERE status = 'completed' AND completed_at IS NOT NULL
+                GROUP BY 1
+            )
+            SELECT to_char(m.month_start, 'Mon') AS month,
+                   to_char(m.month_start, 'Mon YY') AS full_month,
+                   to_char(m.month_start, 'YYYY-MM') AS month_key,
+                   EXTRACT(YEAR FROM m.month_start)::int AS year,
+                   EXTRACT(MONTH FROM m.month_start)::int AS month_number,
+                   coalesce(a.value, 0) AS value,
+                   coalesce(a.rides, 0)::int AS rides
+            FROM months m
+            LEFT JOIN agg a ON a.month_start = m.month_start
+            WHERE ($1::int IS NULL OR EXTRACT(YEAR FROM m.month_start)::int = $1::int)
+            ORDER BY m.month_start ASC`,
+            [filterYear]
         );
         return success(res, "Monthly earnings retrieved", result.rows.map((row) => ({
             month: row.month,
-            value: Number(row.value)
+            full_month: row.full_month,
+            month_key: row.month_key,
+            year: Number(row.year),
+            month_number: Number(row.month_number),
+            value: Number(row.value),
+            rides: Number(row.rides || 0)
         })));
     } catch (err) {
         return error(res, err.message, 500);
@@ -413,6 +455,82 @@ Object.entries(BOOKING_TYPES).forEach(([slug, enumValue]) => {
                     dropoff: row.destination_city_name || row.destination_address,
                     paymentMethod: "cash"
                 }));
+                return success(res, "Bookings retrieved", data);
+            }
+
+            if (slug === "cab") {
+                const result = await db.query(
+                    `SELECT r.*,
+                            cbd.zone_name AS cab_zone_name,
+                            cbd.pricing_source AS cab_pricing_source,
+                            cbd.recommended_fare AS cab_recommended_fare,
+                            cbd.min_allowed_fare AS cab_min_allowed_fare,
+                            cbd.surge_multiplier AS cab_surge_multiplier,
+                            cbd.night_surcharge_applied AS cab_night_surcharge_applied,
+                            oz.name AS operational_zone_name
+                     FROM rides r
+                     LEFT JOIN cab_booking_details cbd ON cbd.ride_id = r.id
+                     LEFT JOIN operational_zones oz ON oz.id = COALESCE(cbd.zone_id, r.zone_id)
+                     WHERE r.service_type = $1
+                     ORDER BY r.created_at DESC
+                     LIMIT $2`,
+                    [enumValue, limit]
+                );
+                const userIds = [];
+                for (const r of result.rows) {
+                    if (r.passenger_user_id) userIds.push(r.passenger_user_id);
+                    if (r.driver_user_id) userIds.push(r.driver_user_id);
+                }
+                const usersById = {};
+                const vehiclesByCode = {};
+                if (userIds.length > 0) {
+                    try {
+                        const uRes = await identityDb.query(
+                            "SELECT id, full_name FROM users WHERE id = ANY($1::uuid[])",
+                            [userIds]
+                        );
+                        for (const u of uRes.rows) {
+                            usersById[String(u.id).toLowerCase()] = u.full_name;
+                        }
+                    } catch { /* fallback cleanly when identity DB is unavailable */ }
+                }
+                try {
+                    const vtRes = await identityDb.query(
+                        "SELECT LOWER(TRIM(code)) AS code, title, seating_capacity FROM vehicle_types"
+                    );
+                    for (const vt of vtRes.rows) {
+                        vehiclesByCode[vt.code] = vt;
+                    }
+                } catch { /* fallback cleanly when identity DB is unavailable */ }
+
+                const data = result.rows.map((row) => {
+                    const codeKey = row.vehicle_type_code ? String(row.vehicle_type_code).trim().toLowerCase() : "";
+                    const vt = codeKey ? vehiclesByCode[codeKey] : null;
+                    const seatLabel = vt?.seating_capacity != null
+                        ? `${vt.seating_capacity} ${Number(vt.seating_capacity) === 1 ? "Seat" : "Seats"}`
+                        : "—";
+                    return {
+                        ...row,
+                        orderId: row.order_id,
+                        date: row.created_at,
+                        customer: (row.passenger_user_id && usersById[String(row.passenger_user_id).toLowerCase()]) || row.pickup_address,
+                        driver: (row.driver_user_id && usersById[String(row.driver_user_id).toLowerCase()]) || row.driver_user_id || "—",
+                        vehicle: vt?.title || (row.vehicle_type_code ? String(row.vehicle_type_code).replace(/\b\w/g, (c) => c.toUpperCase()) : "—"),
+                        capacity: seatLabel,
+                        vehicleCapacity: vt?.seating_capacity ?? null,
+                        zoneName: row.cab_zone_name || row.operational_zone_name || "Default Citywide",
+                        recommendedFare: row.cab_recommended_fare != null ? Number(row.cab_recommended_fare) : null,
+                        total: row.agreed_fare ?? row.passenger_proposed_fare,
+                        rideStatus: String(row.status || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+                        paymentStatus: row.payment_status
+                            ? String(row.payment_status).replace(/\b\w/g, (c) => c.toUpperCase())
+                            : (row.status === "completed" ? "Paid" : "Pending"),
+                        serviceType: slug,
+                        pickup: row.pickup_address,
+                        dropoff: row.destination_address,
+                        paymentMethod: row.payment_method || "cash"
+                    };
+                });
                 return success(res, "Bookings retrieved", data);
             }
 

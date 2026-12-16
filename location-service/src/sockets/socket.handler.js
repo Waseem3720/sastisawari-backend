@@ -1,6 +1,7 @@
 // Real-time WebSocket Gateway for Live Tracking, Chat, and SOS Emergency
 const { verifyToken, verifyAdminToken } = require("../utils/jwt");
 const ChatModel = require("../models/chat.model");
+const LocationModel = require("../models/location.model");
 const {
     normalizeUuid,
     isValidUuid,
@@ -10,6 +11,50 @@ const {
 } = require("../utils/rideContext");
 
 const ACTIVE_TRACKING_STATUSES = new Set(["accepted", "arrived", "ongoing"]);
+const VERIFY_CACHE_TTL_MS = 15000;
+const PERSIST_INTERVAL_MS = 3000;
+const ENDED_RIDE_TTL_MS = 60000;
+const recentlyEndedRides = new Map();
+
+function markRideTrackingEnded(rideId) {
+    const normalized = normalizeUuid(rideId);
+    if (!normalized) return;
+    const now = Date.now();
+    recentlyEndedRides.set(normalized, now);
+    if (recentlyEndedRides.size > 500) {
+        for (const [id, endedAt] of recentlyEndedRides) {
+            if (now - endedAt > ENDED_RIDE_TTL_MS) {
+                recentlyEndedRides.delete(id);
+            }
+        }
+    }
+}
+
+function parseCoordinate(value, min, max) {
+    if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+        return null;
+    }
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < min || num > max) {
+        return null;
+    }
+    return num;
+}
+
+function normalizeHeadingDegrees(value) {
+    if (value === undefined || value === null || value === "") return 0.0;
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 0.0;
+    const wrapped = num >= 0 && num <= 360 ? num : ((num % 360) + 360) % 360;
+    return Number(wrapped.toFixed(2));
+}
+
+function normalizeSpeedKmh(value) {
+    if (value === undefined || value === null || value === "") return 0.0;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < 0) return 0.0;
+    return Number(Math.min(999.99, num).toFixed(2));
+}
 
 function extractSocketToken(socket) {
     const authToken = socket.handshake.auth && socket.handshake.auth.token;
@@ -44,6 +89,7 @@ function initSockets(io) {
 
     io.on("connection", (socket) => {
         socket.verifiedDriverRides = new Map();
+        socket.lastLocationPersist = new Map();
 
         // Auto-join user room so targeted ride offer notifications reach the user before explicit room join
         if (socket.user && socket.user.id) {
@@ -81,9 +127,26 @@ function initSockets(io) {
                     return emitSocketError(socket, "driver_location_update", "Valid rideId UUID is required");
                 }
 
+                const lat = parseCoordinate(latitude, -90, 90);
+                const lng = parseCoordinate(longitude, -180, 180);
+                if (lat === null || lng === null) {
+                    return emitSocketError(
+                        socket,
+                        "driver_location_update",
+                        "Valid numeric latitude (-90..90) and longitude (-180..180) are required"
+                    );
+                }
+
                 const driverId = normalizeUuid(socket.user.id);
-                const cachedExpiry = socket.verifiedDriverRides.get(normalized);
-                if (!cachedExpiry || Date.now() > cachedExpiry) {
+                const now = Date.now();
+                const endedAt = recentlyEndedRides.get(normalized) || 0;
+                let cached = socket.verifiedDriverRides.get(normalized);
+                if (cached && (now > cached.expiresAt || endedAt >= cached.verifiedAt)) {
+                    socket.verifiedDriverRides.delete(normalized);
+                    cached = null;
+                }
+
+                if (!cached) {
                     const context = await fetchRideContext(normalized);
                     const ride = context.ride;
                     if (!ride.driver_user_id || normalizeUuid(ride.driver_user_id) !== driverId) {
@@ -92,17 +155,57 @@ function initSockets(io) {
                     if (!ACTIVE_TRACKING_STATUSES.has(ride.status)) {
                         return emitSocketError(socket, "driver_location_update", `Ride is '${ride.status}' and not active for tracking`);
                     }
-                    socket.verifiedDriverRides.set(normalized, Date.now() + 15000);
+                    const vehicleTypeCode = typeof ride.vehicle_type_code === "string" && ride.vehicle_type_code.trim()
+                        ? ride.vehicle_type_code.trim().slice(0, 30)
+                        : null;
+                    cached = {
+                        verifiedAt: now,
+                        expiresAt: now + VERIFY_CACHE_TTL_MS,
+                        vehicleTypeCode
+                    };
+                    socket.verifiedDriverRides.set(normalized, cached);
                 }
+
+                const safeHeading = normalizeHeadingDegrees(heading);
+                const safeSpeed = normalizeSpeedKmh(speed);
 
                 socket.to(`ride_${normalized}`).emit("live_driver_location", {
                     rideId: normalized,
-                    latitude,
-                    longitude,
-                    heading,
-                    speed,
+                    latitude: lat,
+                    longitude: lng,
+                    heading: safeHeading,
+                    speed: safeSpeed,
                     timestamp: new Date().toISOString()
                 });
+
+                const lastPersistedAt = socket.lastLocationPersist.get(normalized) || 0;
+                if (now - lastPersistedAt >= PERSIST_INTERVAL_MS) {
+                    socket.lastLocationPersist.set(normalized, now);
+                    try {
+                        await Promise.all([
+                            LocationModel.upsertLocation({
+                                driver_user_id: driverId,
+                                vehicle_type_code: cached.vehicleTypeCode,
+                                latitude: lat,
+                                longitude: lng,
+                                heading_degrees: safeHeading,
+                                speed_kmh: safeSpeed,
+                                is_online: true,
+                                current_ride_id: normalized
+                            }),
+                            LocationModel.saveBreadcrumb({
+                                ride_id: normalized,
+                                driver_user_id: driverId,
+                                latitude: lat,
+                                longitude: lng,
+                                speed_kmh: safeSpeed
+                            })
+                        ]);
+                    } catch (persistErr) {
+                        socket.lastLocationPersist.delete(normalized);
+                        console.error("Failed to persist socket driver location:", persistErr.message);
+                    }
+                }
             } catch (err) {
                 emitSocketError(socket, "driver_location_update", err.message);
             }
@@ -158,4 +261,4 @@ function initSockets(io) {
     });
 }
 
-module.exports = { initSockets };
+module.exports = { initSockets, markRideTrackingEnded };

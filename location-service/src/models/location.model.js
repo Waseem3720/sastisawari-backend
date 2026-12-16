@@ -17,7 +17,7 @@ const LocationModel = {
                 driver_user_id, vehicle_type_code, latitude, longitude,
                 geom, heading_degrees, speed_kmh, is_online, current_ride_id, last_ping_at
             ) VALUES (
-                $1, $2, $3, $4,
+                $1, COALESCE($2, (SELECT vehicle_type_code FROM driver_locations WHERE driver_user_id = $1), 'car'), $3, $4,
                 ST_SetSRID(ST_MakePoint($4, $3), 4326),
                 $5, $6, $7, $8, CURRENT_TIMESTAMP
             )

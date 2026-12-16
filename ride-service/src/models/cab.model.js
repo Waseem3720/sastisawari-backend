@@ -236,6 +236,14 @@ const CabModel = {
         const boundary = normalizeZoneBoundary(payload);
         const isActive = payload.is_active !== false;
 
+        const dupRes = await db.query(
+            "SELECT id FROM operational_zones WHERE LOWER(TRIM(name)) = LOWER($1) LIMIT 1",
+            [name]
+        );
+        if (dupRes.rows[0]) {
+            throw createHttpError(`Operational zone "${name}" already exists`, 409);
+        }
+
         try {
             const res = await db.query(
                 `INSERT INTO operational_zones (name, city, polygon_coordinates, is_active)
@@ -276,6 +284,14 @@ const CabModel = {
                 })
                 : existing.polygon_coordinates;
         const isActive = payload.is_active !== undefined ? Boolean(payload.is_active) : existing.is_active;
+
+        const dupRes = await db.query(
+            "SELECT id FROM operational_zones WHERE LOWER(TRIM(name)) = LOWER($1) AND id != $2 LIMIT 1",
+            [name, normalizeUuid(id)]
+        );
+        if (dupRes.rows[0]) {
+            throw createHttpError(`Operational zone "${name}" already exists`, 409);
+        }
 
         try {
             const res = await db.query(
@@ -575,6 +591,20 @@ const CabModel = {
         if (!isValidUuid(rideId)) return null;
         const res = await client.query("SELECT * FROM cab_booking_details WHERE ride_id = $1 LIMIT 1", [normalizeUuid(rideId)]);
         return res.rows[0] || null;
+    },
+
+    async getCabBookingDetailsByRideIds(rideIds = [], client = db) {
+        const cleanIds = [...new Set((rideIds || []).filter(isValidUuid).map(normalizeUuid))];
+        if (cleanIds.length === 0) return {};
+        const res = await client.query(
+            "SELECT * FROM cab_booking_details WHERE ride_id = ANY($1::uuid[])",
+            [cleanIds]
+        );
+        const map = {};
+        for (const row of res.rows) {
+            map[row.ride_id] = row;
+        }
+        return map;
     }
 };
 

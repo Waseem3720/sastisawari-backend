@@ -6,6 +6,7 @@ const TelephonyModel = require("../models/telephony.model");
 const { verifyInternalServiceToken } = require("../utils/jwt");
 const { sendPushToUser } = require("../utils/fcm");
 const { success, error } = require("../utils/response");
+const { markRideTrackingEnded } = require("../sockets/socket.handler");
 
 function normalizeId(value) {
     return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -161,6 +162,7 @@ router.post("/events/ride-lifecycle", internalServiceAuth, async (req, res) => {
     }
 
     if (event_type === "ride_completed" || event_type === "ride_cancelled") {
+        markRideTrackingEnded(rideId);
         await Promise.allSettled([
             ChatModel.closeRoom(rideId),
             TelephonyModel.expireMaskedSession(rideId),

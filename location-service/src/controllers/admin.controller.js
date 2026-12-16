@@ -2,6 +2,11 @@ const db = require("../config/db");
 const LocationModel = require("../models/location.model");
 const NotificationModel = require("../models/notification.model");
 const { getFcmServiceAccount, getFcmAccessToken, sendFcmNotification } = require("../utils/fcm");
+const {
+    normalizeUuid,
+    fetchOnlineDriversIdentityContext,
+    fetchActiveRidesForDrivers
+} = require("../utils/rideContext");
 const { success, error } = require("../utils/response");
 
 function normalizeAudience(raw) {
@@ -83,7 +88,47 @@ const AdminLocationController = {
     async getOnlineMap(req, res) {
         try {
             const onlineDrivers = await LocationModel.getOnlineDriversMap();
-            return success(res, "Live online driver locations retrieved", onlineDrivers);
+            if (!onlineDrivers.length) {
+                return success(res, "Live online driver locations retrieved", []);
+            }
+
+            const driverUserIds = onlineDrivers.map((row) => row.driver_user_id).filter(Boolean);
+            const currentRideIds = onlineDrivers.map((row) => row.current_ride_id).filter(Boolean);
+
+            const [identityMap, rideContext] = await Promise.all([
+                fetchOnlineDriversIdentityContext(driverUserIds),
+                fetchActiveRidesForDrivers(driverUserIds, currentRideIds)
+            ]);
+
+            const enriched = onlineDrivers.map((row) => {
+                const driverKey = normalizeUuid(row.driver_user_id);
+                const rideKey = row.current_ride_id ? normalizeUuid(row.current_ride_id) : "";
+                const identity = identityMap[driverKey] || null;
+                const activeRide = rideContext.by_driver_id[driverKey]
+                    || (rideKey ? rideContext.by_ride_id[rideKey] : null)
+                    || null;
+                const effectiveRideId = activeRide?.id || row.current_ride_id || null;
+                const isOnActiveRide = Boolean(activeRide || effectiveRideId);
+
+                return {
+                    ...row,
+                    latitude: row.latitude != null ? Number(row.latitude) : null,
+                    longitude: row.longitude != null ? Number(row.longitude) : null,
+                    current_ride_id: effectiveRideId,
+                    driver_profile_id: identity?.driver_profile_id || null,
+                    driver_name: identity?.full_name || null,
+                    full_name: identity?.full_name || null,
+                    avatar_url: identity?.avatar_url || null,
+                    rating_avg: identity?.rating_avg ?? null,
+                    is_driver_verified: identity ? Boolean(identity.is_driver_verified) : null,
+                    vehicle: identity?.vehicle || null,
+                    is_on_active_ride: isOnActiveRide,
+                    availability_status: isOnActiveRide ? "on_ride" : "available",
+                    active_ride: activeRide
+                };
+            });
+
+            return success(res, "Live online driver locations retrieved", enriched);
         } catch (err) {
             return error(res, err.message, 500);
         }

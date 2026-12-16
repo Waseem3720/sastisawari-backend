@@ -1,10 +1,11 @@
 const express = require("express");
 const db = require("../config/db");
+const DriverModel = require("../models/driver.model");
 const { verifyInternalServiceToken } = require("../utils/jwt");
 const { loadDecryptedSetting } = require("../utils/providerSettings");
 const { success, error } = require("../utils/response");
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const router = express.Router();
 
 function requireInternalService(req, res, next) {
@@ -62,6 +63,27 @@ router.get("/internal/settings/map", requireInternalService, async (req, res) =>
         return success(res, "Map settings retrieved", mapCfg);
     } catch (err) {
         return error(res, err.message, err.statusCode || 500);
+    }
+});
+
+// POST /internal/drivers/online-context — batch driver names & active vehicles for Location Service online-map
+router.post("/internal/drivers/online-context", requireInternalService, async (req, res) => {
+    try {
+        const rawIds = Array.isArray(req.body?.user_ids) ? req.body.user_ids : [];
+        const userIds = [...new Set(
+            rawIds
+                .map((id) => String(id || "").trim().toLowerCase())
+                .filter((id) => UUID_REGEX.test(id))
+        )].slice(0, 500);
+
+        if (userIds.length === 0) {
+            return success(res, "Online drivers context retrieved", {});
+        }
+
+        const contextMap = await DriverModel.getOnlineDriversContextByUserIds(userIds);
+        return success(res, "Online drivers context retrieved", contextMap);
+    } catch (err) {
+        return error(res, err.message, 500);
     }
 });
 

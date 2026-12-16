@@ -69,35 +69,49 @@ const AdminController = {
                 search: search || ""
             });
 
-            // One batch lookup: wallet balances live in the Payment DB, keyed by user id.
-            const walletBalances = await paymentDb.getWalletBalancesByUserIds(
-                drivers.map((driver) => driver.user_id)
-            );
+            // Batch lookups: wallet balances (Payment DB) and active vehicles (Identity DB)
+            const [walletBalances, vehiclesByProfile] = await Promise.all([
+                paymentDb.getWalletBalancesByUserIds(drivers.map((driver) => driver.user_id)),
+                DriverModel.getActiveVehiclesByProfileIds(drivers.map((driver) => driver.id))
+            ]);
 
-            const mapped = drivers.map((driver) => ({
-                ...driver,
-                name: driver.full_name,
-                phone: driver.phone_number,
-                image: driver.avatar_url,
-                online: Boolean(driver.is_online),
-                verified: Boolean(driver.is_driver_verified),
-                active: driver.user_status === "active",
-                status: driver.approval_status
-                    ? String(driver.approval_status).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
-                    : driver.approval_status,
-                rating: Number(driver.rating_avg || 0),
-                rides: driver.total_trips_completed || 0,
-                earnings: 0,
-                walletBalance: walletBalances[String(driver.user_id)] ?? 0,
-                memberSince: driver.created_at,
-                loginType: "OTP",
-                vehicle: { plate: "", brand: "", model: "", type: "", title: "", capacity: "" },
-                subscription: { status: "Inactive", planName: "\u2014" },
-                documents: [],
-                walletTx: [],
-                withdrawals: [],
-                ridesByType: {}
-            }));
+            const mapped = drivers.map((driver) => {
+                const profileVehicle = vehiclesByProfile[String(driver.id).toLowerCase()];
+                return {
+                    ...driver,
+                    name: driver.full_name,
+                    phone: driver.phone_number,
+                    image: driver.avatar_url,
+                    online: Boolean(driver.is_online),
+                    verified: Boolean(driver.is_driver_verified),
+                    active: driver.user_status === "active",
+                    status: driver.approval_status
+                        ? String(driver.approval_status).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+                        : driver.approval_status,
+                    rating: Number(driver.rating_avg || 0),
+                    rides: driver.total_trips_completed || 0,
+                    earnings: 0,
+                    walletBalance: walletBalances[String(driver.user_id)] ?? 0,
+                    memberSince: driver.created_at,
+                    loginType: "OTP",
+                    vehicle: profileVehicle
+                        ? {
+                            plate: profileVehicle.plate,
+                            brand: profileVehicle.brand,
+                            model: profileVehicle.model,
+                            type: profileVehicle.type,
+                            typeCode: profileVehicle.type_code,
+                            title: profileVehicle.title,
+                            capacity: profileVehicle.capacity
+                        }
+                        : { plate: "", brand: "", model: "", type: "", title: "", capacity: "" },
+                    subscription: { status: "Inactive", planName: "\u2014" },
+                    documents: [],
+                    walletTx: [],
+                    withdrawals: [],
+                    ridesByType: {}
+                };
+            });
 
             return success(res, "Drivers retrieved", mapped);
         } catch (err) {

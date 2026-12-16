@@ -452,6 +452,87 @@ const DriverModel = {
         return res.rows;
     },
 
+    async getActiveVehiclesByProfileIds(driverProfileIds = []) {
+        const ids = [...new Set((driverProfileIds || []).map((id) => String(id || "").trim().toLowerCase()).filter(Boolean))];
+        if (ids.length === 0) return {};
+        const res = await db.query(
+            `SELECT DISTINCT ON (dv.driver_profile_id)
+                    dv.driver_profile_id,
+                    dv.license_plate,
+                    dv.color,
+                    dv.model_year,
+                    vt.code AS vehicle_type_code,
+                    vt.title AS vehicle_type_title,
+                    vt.seating_capacity,
+                    vb.name AS brand_name,
+                    vm.name AS model_name
+             FROM driver_vehicles dv
+             LEFT JOIN vehicle_types vt ON dv.vehicle_type_id = vt.id
+             LEFT JOIN vehicle_brands vb ON dv.brand_id = vb.id
+             LEFT JOIN vehicle_models vm ON dv.model_id = vm.id
+             WHERE dv.driver_profile_id = ANY($1::uuid[])
+             ORDER BY dv.driver_profile_id, dv.is_active_vehicle DESC, dv.updated_at DESC NULLS LAST, dv.created_at DESC`,
+            [ids]
+        );
+        const map = {};
+        for (const row of res.rows) {
+            map[String(row.driver_profile_id).toLowerCase()] = {
+                plate: row.license_plate || "",
+                brand: row.brand_name || "",
+                model: row.model_name || "",
+                type: row.vehicle_type_title || row.vehicle_type_code || "",
+                type_code: row.vehicle_type_code ? String(row.vehicle_type_code).toLowerCase() : "",
+                title: row.vehicle_type_title || "",
+                capacity: row.seating_capacity != null ? `${row.seating_capacity} ${Number(row.seating_capacity) === 1 ? "Seat" : "Seats"}` : "",
+                color: row.color || "",
+                model_year: row.model_year ?? null
+            };
+        }
+        return map;
+    },
+
+    async getOnlineDriversContextByUserIds(userIds = []) {
+        const ids = [...new Set((userIds || []).map((id) => String(id || "").trim().toLowerCase()).filter(Boolean))];
+        if (ids.length === 0) return {};
+        const usersRes = await db.query(
+            `SELECT u.id AS user_id,
+                    u.full_name,
+                    u.avatar_url,
+                    u.rating_avg,
+                    u.is_driver_verified,
+                    dp.id AS driver_profile_id,
+                    dp.driver_tier,
+                    dp.approval_status
+             FROM users u
+             LEFT JOIN driver_profiles dp ON dp.user_id = u.id
+             WHERE u.id = ANY($1::uuid[])`,
+            [ids]
+        );
+        const profileIds = usersRes.rows.map((r) => r.driver_profile_id).filter(Boolean);
+        const vehiclesByProfile = profileIds.length
+            ? await this.getActiveVehiclesByProfileIds(profileIds)
+            : {};
+
+        const map = {};
+        for (const row of usersRes.rows) {
+            const key = String(row.user_id).toLowerCase();
+            const profileKey = row.driver_profile_id ? String(row.driver_profile_id).toLowerCase() : null;
+            const vehicle = profileKey && vehiclesByProfile[profileKey] ? vehiclesByProfile[profileKey] : null;
+            map[key] = {
+                user_id: row.user_id,
+                driver_profile_id: row.driver_profile_id || null,
+                full_name: row.full_name || null,
+                avatar_url: row.avatar_url || null,
+                rating_avg: row.rating_avg != null ? Number(row.rating_avg) : null,
+                driver_tier: row.driver_tier || null,
+                is_driver_verified: Boolean(row.is_driver_verified),
+                approval_status: row.approval_status || null,
+                vehicle
+            };
+        }
+        return map;
+    },
+
     // Referral Tree (Closure Table for 20-level MLM hierarchy)
     async syncReferralHierarchy(userId) {
         if (!userId) return;

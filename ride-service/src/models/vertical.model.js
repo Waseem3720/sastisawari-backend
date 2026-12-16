@@ -117,8 +117,8 @@ const VerticalModel = {
         package_id,
         with_driver = true,
         booked_hours
-    }) {
-        const res = await db.query(
+    }, client = db) {
+        const res = await client.query(
             `INSERT INTO rental_booking_details (
                 ride_id, package_id, with_driver, booked_hours
             ) VALUES ($1, $2, $3, $4)
@@ -150,8 +150,8 @@ const VerticalModel = {
         item_category,
         confirmation_pin,
         receiver_pays = false
-    }) {
-        const res = await db.query(
+    }, client = db) {
+        const res = await client.query(
             `INSERT INTO parcel_booking_details (
                 ride_id, sender_name, sender_phone_masked, receiver_name, receiver_phone_masked,
                 delivery_mode, weight_tier, item_category, confirmation_pin, receiver_pays
@@ -182,8 +182,8 @@ const VerticalModel = {
         pickup_urgency = "within_20_mins",
         closed_body_required = false,
         passenger_assist_ride = false
-    }) {
-        const res = await db.query(
+    }, client = db) {
+        const res = await client.query(
             `INSERT INTO freight_booking_details (
                 ride_id, vehicle_category, vehicle_base_charge, loaders_count, loaders_charge,
                 cargo_description, cargo_photo_url, pickup_urgency, closed_body_required, passenger_assist_ride

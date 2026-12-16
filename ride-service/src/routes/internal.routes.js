@@ -1,4 +1,5 @@
 const express = require("express");
+const db = require("../config/db");
 const RideModel = require("../models/ride.model");
 const SupportModel = require("../models/support.model");
 const identityDb = require("../config/identityDb");
@@ -88,6 +89,79 @@ router.get("/internal/support-tickets/:id/context", requireInternalService, asyn
                 assigned_agent_id: ticket.assigned_agent_id,
                 status: ticket.status
             }
+        });
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+// POST /internal/rides/active-by-drivers — active ride context for Location Service online drivers map
+router.post("/internal/rides/active-by-drivers", requireInternalService, async (req, res) => {
+    try {
+        const rawDriverIds = Array.isArray(req.body?.driver_ids) ? req.body.driver_ids : [];
+        const rawRideIds = Array.isArray(req.body?.ride_ids) ? req.body.ride_ids : [];
+
+        const driverIds = [...new Set(
+            rawDriverIds.map((id) => normalizeUuid(id)).filter((id) => isValidUuid(id))
+        )].slice(0, 500);
+        const rideIds = [...new Set(
+            rawRideIds.map((id) => normalizeUuid(id)).filter((id) => isValidUuid(id))
+        )].slice(0, 500);
+
+        if (driverIds.length === 0 && rideIds.length === 0) {
+            return success(res, "Active driver rides retrieved", { by_driver_id: {}, by_ride_id: {} });
+        }
+
+        const resDb = await db.query(
+            `SELECT id, order_id, service_type, status, driver_user_id, vehicle_type_code,
+                    pickup_address, pickup_latitude, pickup_longitude,
+                    destination_address, destination_latitude, destination_longitude,
+                    started_at, created_at
+             FROM rides
+             WHERE status IN ('accepted', 'arrived', 'ongoing')
+               AND (
+                   ($1::uuid[] <> '{}'::uuid[] AND driver_user_id = ANY($1::uuid[]))
+                   OR ($2::uuid[] <> '{}'::uuid[] AND id = ANY($2::uuid[]))
+               )
+             ORDER BY updated_at DESC, created_at DESC`,
+            [driverIds, rideIds]
+        );
+
+        const byDriverId = {};
+        const byRideId = {};
+        for (const row of resDb.rows) {
+            const mapped = {
+                id: row.id,
+                order_id: row.order_id,
+                service_type: row.service_type,
+                status: row.status,
+                driver_user_id: row.driver_user_id,
+                vehicle_type_code: row.vehicle_type_code,
+                pickup: {
+                    address: row.pickup_address || null,
+                    latitude: row.pickup_latitude != null ? Number(row.pickup_latitude) : null,
+                    longitude: row.pickup_longitude != null ? Number(row.pickup_longitude) : null
+                },
+                dropoff: {
+                    address: row.destination_address || null,
+                    latitude: row.destination_latitude != null ? Number(row.destination_latitude) : null,
+                    longitude: row.destination_longitude != null ? Number(row.destination_longitude) : null
+                },
+                started_at: row.started_at || null,
+                created_at: row.created_at || null
+            };
+            byRideId[normalizeUuid(row.id)] = mapped;
+            if (row.driver_user_id) {
+                const driverKey = normalizeUuid(row.driver_user_id);
+                if (!byDriverId[driverKey]) {
+                    byDriverId[driverKey] = mapped;
+                }
+            }
+        }
+
+        return success(res, "Active driver rides retrieved", {
+            by_driver_id: byDriverId,
+            by_ride_id: byRideId
         });
     } catch (err) {
         return error(res, err.message, 500);

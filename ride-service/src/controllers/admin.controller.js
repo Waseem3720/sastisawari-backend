@@ -1,6 +1,7 @@
 const { Pool } = require("pg");
 const RideModel = require("../models/ride.model");
 const VerticalModel = require("../models/vertical.model");
+const CabModel = require("../models/cab.model");
 const ZoneModel = require("../models/zone.model");
 const SupportModel = require("../models/support.model");
 const SettlementModel = require("../models/settlement.model");
@@ -61,6 +62,7 @@ const AdminRideController = {
             ]);
 
             const verticalTables = {
+                cab: "cab_booking_details",
                 rental: "rental_booking_details",
                 parcel: "parcel_booking_details",
                 freight: "freight_booking_details",
@@ -70,7 +72,9 @@ const AdminRideController = {
             const verticalTable = verticalTables[ride.service_type];
             if (verticalTable) {
                 try {
-                    if (ride.service_type === "city_to_city") {
+                    if (ride.service_type === "cab") {
+                        vertical = await CabModel.getCabBookingDetails(ride.id);
+                    } else if (ride.service_type === "city_to_city") {
                         vertical = await VerticalModel.getCityToCityDetails(ride.id);
                     } else {
                         const verticalResult = await db.query(`SELECT * FROM ${verticalTable} WHERE ride_id = $1`, [ride.id]);
@@ -78,6 +82,16 @@ const AdminRideController = {
                     }
                 } catch (err) {
                     vertical = null;
+                }
+            }
+
+            let vehicleCapacity = null;
+            if (ride.vehicle_type_code) {
+                try {
+                    const vtInfo = await identityDbHelper.findVehicleTypeByCode(ride.vehicle_type_code);
+                    vehicleCapacity = vtInfo?.seating_capacity ?? null;
+                } catch {
+                    vehicleCapacity = null;
                 }
             }
 
@@ -107,6 +121,7 @@ const AdminRideController = {
                 ...(derivedPaymentStatus ? { payment_status: derivedPaymentStatus } : {}),
                 settlement,
                 vertical,
+                vehicle_capacity: vehicleCapacity,
                 passenger,
                 stops: stopsResult.rows,
                 rating: ratingResult.rows[0] || null

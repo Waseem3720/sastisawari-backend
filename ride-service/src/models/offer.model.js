@@ -5,10 +5,10 @@ const IntercityModel = require("./intercity.model");
 const RideModel = require("./ride.model");
 const { createHttpError, normalizeUuid } = require("../utils/validation");
 
-async function assertIntercityOfferEligibility(client, ride, driverUserId, { expireIfOverdue = false } = {}) {
-    if (!ride || ride.service_type !== "city_to_city") return;
+async function assertDriverServiceVehicleEligibility(client, ride, driverUserId, { expireIfOverdue = false } = {}) {
+    if (!ride) return;
 
-    if (ride.scheduled_pickup_at && new Date(ride.scheduled_pickup_at).getTime() <= Date.now()) {
+    if (ride.service_type === "city_to_city" && ride.scheduled_pickup_at && new Date(ride.scheduled_pickup_at).getTime() <= Date.now()) {
         if (expireIfOverdue) {
             await client.query(
                 `UPDATE rides
@@ -35,17 +35,19 @@ async function assertIntercityOfferEligibility(client, ride, driverUserId, { exp
     }
 
     if (!driverUserId) return;
+    if (!["city_to_city", "cab"].includes(ride.service_type)) return;
 
+    const serviceLabel = ride.service_type === "city_to_city" ? "Intercity" : "Cab";
     const driverVehicle = await identityDb.findDriverActiveVehicle(driverUserId);
     if (!driverVehicle || !driverVehicle.vehicle_type_active) {
-        throw createHttpError("Driver must have an active registered vehicle to bid on Intercity rides", 403);
+        throw createHttpError(`Driver must have an active registered vehicle to bid on ${serviceLabel} rides`, 403);
     }
 
     const requestedCode = String(ride.vehicle_type_code || "").trim().toLowerCase();
     const driverCode = String(driverVehicle.vehicle_type_code || "").trim().toLowerCase();
     if (requestedCode && driverCode !== requestedCode) {
         throw createHttpError(
-            `Registered vehicle (${driverCode}) does not match requested Intercity vehicle (${requestedCode})`,
+            `Registered vehicle (${driverCode}) does not match requested ${serviceLabel} vehicle (${requestedCode})`,
             403
         );
     }
@@ -92,11 +94,28 @@ const OfferModel = {
                 throw createHttpError("Ride is no longer accepting offers", 409);
             }
 
-            await assertIntercityOfferEligibility(client, ride, normalizedDriverId, { expireIfOverdue: true });
+            await assertDriverServiceVehicleEligibility(client, ride, normalizedDriverId, { expireIfOverdue: true });
 
-            if (ride.zone_id) {
+            let cabDetailFloor = 0;
+            if (ride.service_type === "cab") {
+                try {
+                    const cabDetailRes = await client.query(
+                        "SELECT min_allowed_fare FROM cab_booking_details WHERE ride_id = $1 LIMIT 1",
+                        [normalizedRideId]
+                    );
+                    cabDetailFloor = cabDetailRes.rows[0]?.min_allowed_fare != null
+                        ? Number(cabDetailRes.rows[0].min_allowed_fare)
+                        : 0;
+                } catch {
+                    cabDetailFloor = 0;
+                }
+            }
+
+            if (cabDetailFloor > 0 && offered_fare < cabDetailFloor) {
+                throw createHttpError(`Offered fare cannot be below minimum allowed Cab fare (Rs ${cabDetailFloor})`, 400);
+            } else if (ride.zone_id) {
                 const zoneFareRes = await client.query(
-                    "SELECT min_fare FROM zone_fare_configs WHERE zone_id = $1 AND vehicle_type_code = $2 LIMIT 1",
+                    "SELECT min_fare FROM zone_fare_configs WHERE zone_id = $1 AND LOWER(TRIM(vehicle_type_code)) = LOWER(TRIM($2)) LIMIT 1",
                     [ride.zone_id, ride.vehicle_type_code]
                 );
                 const minZoneFare = zoneFareRes.rows[0] ? Number(zoneFareRes.rows[0].min_fare) : 0;
@@ -104,6 +123,21 @@ const OfferModel = {
                 const minAllowedZoneFare = Number((minZoneFare * (1 - pct / 100)).toFixed(2));
                 if (minAllowedZoneFare > 0 && offered_fare < minAllowedZoneFare) {
                     throw createHttpError(`Offered fare cannot be below zone minimum fare (Rs ${minAllowedZoneFare})`, 400);
+                }
+            } else if (ride.service_type === "cab") {
+                try {
+                    const globalFareRes = await client.query(
+                        "SELECT min_fare FROM cab_vehicle_fares WHERE LOWER(TRIM(vehicle_type_code)) = LOWER(TRIM($1)) AND is_active = TRUE LIMIT 1",
+                        [ride.vehicle_type_code]
+                    );
+                    const minGlobalFare = globalFareRes.rows[0] ? Number(globalFareRes.rows[0].min_fare) : 0;
+                    const pct = Math.min(Math.max(Number(min_bid_below_zone_percent || 0), 0), 100);
+                    const minAllowedGlobalFare = Number((minGlobalFare * (1 - pct / 100)).toFixed(2));
+                    if (minAllowedGlobalFare > 0 && offered_fare < minAllowedGlobalFare) {
+                        throw createHttpError(`Offered fare cannot be below minimum allowed Cab fare (Rs ${minAllowedGlobalFare})`, 400);
+                    }
+                } catch (err) {
+                    if (err.statusCode) throw err;
                 }
             }
 
@@ -224,7 +258,7 @@ const OfferModel = {
                 throw createHttpError("Ride is no longer accepting offers", 409);
             }
 
-            await assertIntercityOfferEligibility(client, ride, null, { expireIfOverdue: true });
+            await assertDriverServiceVehicleEligibility(client, ride, null, { expireIfOverdue: true });
 
             const offerRes = await client.query("SELECT * FROM ride_offers WHERE id = $1 FOR UPDATE", [normalizedOfferId]);
             const offer = offerRes.rows[0];
@@ -243,7 +277,7 @@ const OfferModel = {
             }
 
             const offerDriverId = normalizeUuid(offer.driver_user_id);
-            await assertIntercityOfferEligibility(client, ride, offerDriverId);
+            await assertDriverServiceVehicleEligibility(client, ride, offerDriverId);
             await assertDriverBookingQuotaWithinTx(client, offerDriverId);
 
             // 1. Atomically mark chosen offer accepted

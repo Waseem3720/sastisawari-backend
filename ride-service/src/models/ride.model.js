@@ -23,7 +23,9 @@ const RideModel = {
         auto_accept_enabled = false,
         zone_id = null,
         scheduled_pickup_at = null,
-        idempotency_key = null
+        idempotency_key = null,
+        payment_method = "cash",
+        payment_status = "pending"
     }, client = db) {
         const res = await client.query(
             `INSERT INTO rides (
@@ -32,9 +34,10 @@ const RideModel = {
                 destination_address, destination_latitude, destination_longitude,
                 estimated_distance_km, estimated_duration_mins,
                 passenger_proposed_fare, surge_multiplier, ride_start_otp,
-                auto_accept_enabled, zone_id, scheduled_pickup_at, idempotency_key, status
+                auto_accept_enabled, zone_id, scheduled_pickup_at, idempotency_key,
+                payment_method, payment_status, status
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'placed'
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, 'placed'
             ) RETURNING *`,
             [
                 order_id, service_type, passenger_user_id, vehicle_type_code,
@@ -42,7 +45,8 @@ const RideModel = {
                 destination_address, destination_latitude, destination_longitude,
                 estimated_distance_km, estimated_duration_mins,
                 passenger_proposed_fare, surge_multiplier, ride_start_otp,
-                auto_accept_enabled, zone_id, scheduled_pickup_at, idempotency_key
+                auto_accept_enabled, zone_id, scheduled_pickup_at, idempotency_key,
+                payment_method, payment_status
             ]
         );
         return res.rows[0];
@@ -313,8 +317,8 @@ const RideModel = {
         const params = [searchTimerSeconds];
 
         if (vehicle_type_code) {
-            params.push(vehicle_type_code);
-            query += ` AND r.vehicle_type_code = $${params.length}`;
+            params.push(String(vehicle_type_code).trim().toLowerCase());
+            query += ` AND LOWER(TRIM(r.vehicle_type_code)) = $${params.length}`;
         }
 
         if (service_type) {

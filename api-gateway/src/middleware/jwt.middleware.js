@@ -24,9 +24,15 @@ function gatewayJwtVerify(req, res, next) {
     const mode = config.auth.gatewayJwtVerify;
     if (mode === "off") return next();
 
+    // Public endpoints (including /api/v1/content/map-config called by Admin Dashboard and apps)
+    // must not fail when callers send an Admin JWT, User JWT, or no Authorization header.
+    if (isPublicPath(req.path)) {
+        return next();
+    }
+
     const authHeader = req.headers.authorization;
     if (!authHeader) {
-        if (mode === "required" && !isPublicPath(req.path)) {
+        if (mode === "required") {
             return res.status(401).json({ success: false, message: "Authorization token is required" });
         }
         return next();
