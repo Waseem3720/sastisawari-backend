@@ -18,7 +18,7 @@ const SOSModel = {
                 latitude, longitude, geom, google_maps_url, status
             ) VALUES (
                 $1, $2, $3, $4,
-                $5, $6, ST_SetSRID(ST_MakePoint($6, $5), 4326),
+                $5::numeric, $6::numeric, ST_SetSRID(ST_MakePoint($6::double precision, $5::double precision), 4326),
                 $7, 'pending'
             ) RETURNING *`,
             [booking_id, caller_user_id, caller_role, sos_type, latitude, longitude, google_maps_url]

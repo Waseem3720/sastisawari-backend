@@ -17,9 +17,16 @@ const LocationModel = {
                 driver_user_id, vehicle_type_code, latitude, longitude,
                 geom, heading_degrees, speed_kmh, is_online, current_ride_id, last_ping_at
             ) VALUES (
-                $1, COALESCE($2, (SELECT vehicle_type_code FROM driver_locations WHERE driver_user_id = $1), 'car'), $3, $4,
-                ST_SetSRID(ST_MakePoint($4, $3), 4326),
-                $5, $6, $7, $8, CURRENT_TIMESTAMP
+                $1::uuid,
+                COALESCE($2::varchar, (SELECT vehicle_type_code FROM driver_locations WHERE driver_user_id = $1::uuid), 'car'),
+                $3::numeric,
+                $4::numeric,
+                ST_SetSRID(ST_MakePoint($4::double precision, $3::double precision), 4326),
+                $5::numeric,
+                $6::numeric,
+                $7::boolean,
+                $8::uuid,
+                CURRENT_TIMESTAMP
             )
             ON CONFLICT (driver_user_id) DO UPDATE SET
                 vehicle_type_code = COALESCE(EXCLUDED.vehicle_type_code, driver_locations.vehicle_type_code),
