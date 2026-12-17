@@ -256,7 +256,9 @@ const AuthController = {
                     avatar_url: user.avatar_url,
                     primary_role: user.primary_role,
                     is_phone_verified: user.is_phone_verified,
+                    is_email_verified: Boolean(user.is_email_verified),
                     is_driver_verified: user.is_driver_verified,
+                    is_google_linked: Boolean(user.google_sub),
                     referral_code: user.referral_code,
                     rating_avg: user.rating_avg,
                     total_trips_completed: user.total_trips_completed
@@ -280,7 +282,7 @@ const AuthController = {
             }
 
             return success(res, "User profile retrieved", {
-                user,
+                user: UserModel.toPublicUser(user),
                 driver_profile: driverProfile
             });
         } catch (err) {
@@ -356,21 +358,20 @@ const AuthController = {
         }
     },
 
-    // POST /api/v1/auth/google — Passenger/Driver Google OAuth Sign-In (verifies real Google ID token / auth code)
+    // POST /api/v1/auth/google — Passenger/Driver Google OAuth Sign-In (Option 1: linked accounts only, never auto-creates)
     async googleLogin(req, res) {
         try {
-            const { id_token, code, redirect_uri, initial_role = "passenger", referral_code } = req.body || {};
+            const { id_token, code, redirect_uri, initial_role } = req.body || {};
             if (!id_token && !code) {
                 return error(res, "Google id_token or authorization code is required", 400);
             }
-            if (!["passenger", "driver"].includes(initial_role)) {
-                return error(res, "Invalid role. Only 'passenger' or 'driver' registration is allowed.", 400);
+            if (initial_role !== undefined && initial_role !== null && initial_role !== "" && !["passenger", "driver"].includes(initial_role)) {
+                return error(res, "Invalid role. Only 'passenger' or 'driver' is allowed.", 400);
             }
 
             const googleProfile = await authenticateGoogleCredential({ id_token, code, redirect_uri });
 
-            let user = await UserModel.findByGoogleSub(googleProfile.sub);
-            let isNewUser = false;
+            const user = await UserModel.findByGoogleSub(googleProfile.sub);
 
             if (!user) {
                 const emailMatch = await UserModel.findByEmail(googleProfile.email);
@@ -378,48 +379,21 @@ const AuthController = {
                     if (!["passenger", "driver"].includes(emailMatch.primary_role)) {
                         return error(res, "Administrative accounts must sign in through the Admin Login portal", 403);
                     }
-                    user = await UserModel.linkGoogleAccount(emailMatch.id, {
-                        google_sub: googleProfile.sub,
-                        full_name: googleProfile.name,
-                        avatar_url: googleProfile.picture
-                    });
+                    if (emailMatch.google_sub && emailMatch.google_sub !== googleProfile.sub) {
+                        return error(res, "This email is already linked to a different Google account.", 409);
+                    }
+                    return error(res, "Google Sign-In is not linked to this account yet. Please sign in using your phone number and link Google from Profile.", 404);
                 }
+
+                return error(res, "No account found with this Google email. Please sign in using your phone number or register first.", 404);
             }
 
-            if (user && user.status !== "active") {
+            if (!["passenger", "driver"].includes(user.primary_role)) {
+                return error(res, "Administrative accounts must sign in through the Admin Login portal", 403);
+            }
+
+            if (user.status !== "active") {
                 return error(res, `Account is ${user.status}. Please contact support.`, 403);
-            }
-
-            if (!user) {
-                isNewUser = true;
-                let referrer = null;
-                let referrerUserId = null;
-                if (referral_code) {
-                    referrer = await UserModel.findByReferralCode(String(referral_code).trim().toUpperCase());
-                    if (referrer) referrerUserId = referrer.id;
-                }
-
-                user = await UserModel.createUser({
-                    phone_number: null,
-                    email: googleProfile.email,
-                    google_sub: googleProfile.sub,
-                    full_name: googleProfile.name,
-                    avatar_url: googleProfile.picture,
-                    auth_provider: "google",
-                    is_phone_verified: false,
-                    is_email_verified: true,
-                    referral_code: generateReferralCode(),
-                    referred_by_user_id: referrerUserId,
-                    primary_role: initial_role
-                });
-
-                if (referrerUserId && initial_role === "driver") {
-                    await DriverModel.addReferralClosure(referrerUserId, user.id);
-                }
-
-                if (referrer) {
-                    void paymentDb.awardSignupReferralCredit({ referrer, newUser: user });
-                }
             }
 
             const token = generateToken({
@@ -429,7 +403,7 @@ const AuthController = {
                 is_driver_verified: user.is_driver_verified
             });
 
-            return success(res, isNewUser ? "Google account registered successfully" : "Signed in with Google successfully", {
+            return success(res, "Signed in with Google successfully", {
                 token,
                 user: {
                     id: user.id,
@@ -441,11 +415,12 @@ const AuthController = {
                     is_phone_verified: user.is_phone_verified,
                     is_email_verified: user.is_email_verified,
                     is_driver_verified: user.is_driver_verified,
+                    is_google_linked: Boolean(user.google_sub),
                     referral_code: user.referral_code,
                     rating_avg: user.rating_avg,
                     total_trips_completed: user.total_trips_completed
                 },
-                is_new_user: isNewUser
+                is_new_user: false
             });
         } catch (err) {
             return error(res, err.message, err.statusCode || 500);

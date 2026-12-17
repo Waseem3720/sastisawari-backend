@@ -18,32 +18,39 @@ const UserModel = {
     },
 
     async findByEmail(email) {
+        const normalized = email ? String(email).trim().toLowerCase() : "";
+        if (!normalized) return null;
         const res = await db.query(
-            "SELECT * FROM users WHERE LOWER(email) = LOWER($1)",
-            [email]
+            "SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1",
+            [normalized]
         );
         return res.rows[0] || null;
     },
 
     async findByGoogleSub(googleSub) {
+        if (!googleSub) return null;
         const res = await db.query(
-            "SELECT * FROM users WHERE google_sub = $1",
+            "SELECT * FROM users WHERE google_sub = $1 LIMIT 1",
             [googleSub]
         );
         return res.rows[0] || null;
     },
 
-    async linkGoogleAccount(id, { google_sub, full_name = null, avatar_url = null }) {
+    async linkGoogleAccount(id, { google_sub, email = null, full_name = null, avatar_url = null }) {
+        const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
         const res = await db.query(
             `UPDATE users
              SET google_sub = $2,
+                 email = COALESCE($3, email),
                  is_email_verified = TRUE,
-                 full_name = COALESCE(full_name, $3),
-                 avatar_url = COALESCE(avatar_url, $4),
+                 full_name = COALESCE(full_name, $4),
+                 avatar_url = COALESCE(avatar_url, $5),
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = $1
+               AND google_sub IS NULL
+               AND status = 'active'
              RETURNING *`,
-            [id, google_sub, full_name, avatar_url]
+            [id, google_sub, normalizedEmail, full_name, avatar_url]
         );
         return res.rows[0] || null;
     },
@@ -78,7 +85,7 @@ const UserModel = {
             [
                 phone_number || null,
                 full_name || null,
-                email || null,
+                email ? String(email).trim().toLowerCase() : null,
                 google_sub || null,
                 avatar_url || null,
                 auth_provider || "phone",
@@ -92,19 +99,45 @@ const UserModel = {
         return res.rows[0];
     },
 
-    async updateProfile(id, { full_name, avatar_url, gender, date_of_birth }) {
+    async updateProfile(id, { full_name, avatar_url, gender, date_of_birth, email, is_email_verified }) {
+        const normalizedEmail = email !== undefined && email !== null
+            ? String(email).trim().toLowerCase()
+            : null;
+        const verifiedFlag = typeof is_email_verified === "boolean" ? is_email_verified : null;
         const res = await db.query(
             `UPDATE users 
              SET full_name = COALESCE($2, full_name),
                  avatar_url = COALESCE($3, avatar_url),
                  gender = COALESCE($4, gender),
                  date_of_birth = COALESCE($5, date_of_birth),
+                 email = COALESCE($6, email),
+                 is_email_verified = COALESCE($7, is_email_verified),
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = $1
              RETURNING *`,
-            [id, full_name, avatar_url, gender, date_of_birth]
+            [
+                id,
+                full_name ?? null,
+                avatar_url ?? null,
+                gender ?? null,
+                date_of_birth ?? null,
+                normalizedEmail,
+                verifiedFlag
+            ]
         );
         return res.rows[0];
+    },
+
+    toPublicUser(user) {
+        if (!user) return null;
+        const { google_sub, ...rest } = user;
+        return {
+            ...rest,
+            is_phone_verified: Boolean(user.is_phone_verified),
+            is_email_verified: Boolean(user.is_email_verified),
+            is_driver_verified: Boolean(user.is_driver_verified),
+            is_google_linked: Boolean(google_sub)
+        };
     },
 
     async updateRole(id, role) {

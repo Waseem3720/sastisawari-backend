@@ -1,6 +1,8 @@
 const UserModel = require("../models/user.model");
 const { success, error } = require("../utils/response");
 const { isValidCloudinaryUrl } = require("../utils/mediaValidation");
+const { normalizeEmail, isValidEmail } = require("../validators/user.validator");
+const { authenticateGoogleCredential } = require("../utils/googleOAuth");
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -8,7 +10,12 @@ const UserController = {
     // PUT /api/v1/users/profile
     async updateProfile(req, res) {
         try {
-            const { full_name, avatar_url, gender, date_of_birth } = req.body;
+            const { full_name, avatar_url, gender, date_of_birth, email } = req.body || {};
+
+            const currentUser = await UserModel.findById(req.user.id);
+            if (!currentUser) {
+                return error(res, "User not found", 404);
+            }
 
             // avatar_url must come from the media upload endpoint (HTTPS Cloudinary delivery URL).
             // Null/empty means "leave unchanged" (the model uses COALESCE).
@@ -18,16 +25,106 @@ const UserController = {
                 }
             }
 
+            let emailToSave = null;
+            let emailVerifiedToSave = null;
+
+            if (email !== undefined && email !== null && String(email).trim() !== "") {
+                if (typeof email !== "string") {
+                    return error(res, "email must be a string", 400);
+                }
+
+                const normalizedEmail = normalizeEmail(email);
+                if (!isValidEmail(normalizedEmail)) {
+                    return error(res, "Please provide a valid email address (max 255 characters)", 400);
+                }
+
+                const currentEmail = normalizeEmail(currentUser.email);
+                if (normalizedEmail !== currentEmail) {
+                    if (currentUser.google_sub) {
+                        return error(res, "Email is linked to Google Sign-In and cannot be changed", 403);
+                    }
+
+                    const existingOwner = await UserModel.findByEmail(normalizedEmail);
+                    if (existingOwner && existingOwner.id !== req.user.id) {
+                        return error(res, "Email is already in use by another account", 409);
+                    }
+
+                    emailToSave = normalizedEmail;
+                    emailVerifiedToSave = false;
+                }
+            }
+
             const updated = await UserModel.updateProfile(req.user.id, {
                 full_name,
                 avatar_url,
                 gender,
-                date_of_birth
+                date_of_birth,
+                email: emailToSave,
+                is_email_verified: emailVerifiedToSave
             });
 
-            return success(res, "Profile updated successfully", updated);
+            return success(res, "Profile updated successfully", UserModel.toPublicUser(updated));
         } catch (err) {
-            return error(res, err.message, 500);
+            if (err && err.code === "23505") {
+                return error(res, "Email is already in use by another account", 409);
+            }
+            return error(res, err.message, err.statusCode || 500);
+        }
+    },
+
+    // POST /api/v1/users/link-google
+    async linkGoogleAccount(req, res) {
+        try {
+            const { id_token, code, redirect_uri } = req.body || {};
+            if (!id_token && !code) {
+                return error(res, "Google id_token or authorization code is required", 400);
+            }
+
+            const currentUser = await UserModel.findById(req.user.id);
+            if (!currentUser) {
+                return error(res, "User not found", 404);
+            }
+            if (currentUser.status !== "active") {
+                return error(res, `Account is ${currentUser.status}. Please contact support.`, 403);
+            }
+            if (!["passenger", "driver"].includes(currentUser.primary_role)) {
+                return error(res, "Administrative accounts cannot link Google Sign-In", 403);
+            }
+            if (currentUser.google_sub) {
+                return error(res, "This account is already linked to a Google account", 409);
+            }
+
+            const googleProfile = await authenticateGoogleCredential({ id_token, code, redirect_uri });
+
+            const existingSubOwner = await UserModel.findByGoogleSub(googleProfile.sub);
+            if (existingSubOwner && existingSubOwner.id !== currentUser.id) {
+                return error(res, "This Google account is already linked to another user", 409);
+            }
+
+            const existingEmailOwner = await UserModel.findByEmail(googleProfile.email);
+            if (existingEmailOwner && existingEmailOwner.id !== currentUser.id) {
+                return error(res, "This Google email is already associated with another account", 409);
+            }
+
+            const linked = await UserModel.linkGoogleAccount(currentUser.id, {
+                google_sub: googleProfile.sub,
+                email: googleProfile.email,
+                full_name: googleProfile.name,
+                avatar_url: googleProfile.picture
+            });
+
+            if (!linked) {
+                return error(res, "Account could not be linked because it is already linked or inactive", 409);
+            }
+
+            return success(res, "Google account linked successfully", {
+                user: UserModel.toPublicUser(linked)
+            });
+        } catch (err) {
+            if (err && err.code === "23505") {
+                return error(res, "This Google account or email is already linked to another account", 409);
+            }
+            return error(res, err.message, err.statusCode || 500);
         }
     },
 
