@@ -217,7 +217,18 @@ const DriverModel = {
 
     async findById(id) {
         const res = await db.query(
-            `SELECT dp.*, u.phone_number, u.email, u.full_name, u.avatar_url, u.rating_avg, u.total_trips_completed, u.is_driver_verified
+            `SELECT dp.*,
+                    u.phone_number,
+                    u.email,
+                    u.full_name,
+                    u.avatar_url,
+                    u.gender,
+                    u.status as user_status,
+                    u.auth_provider,
+                    (u.google_sub IS NOT NULL) as is_google_linked,
+                    u.rating_avg,
+                    u.total_trips_completed,
+                    u.is_driver_verified
              FROM driver_profiles dp
              JOIN users u ON dp.user_id = u.id
              WHERE dp.id = $1`,
@@ -396,7 +407,18 @@ const DriverModel = {
 
     async listDrivers({ status = null, limit = 20, offset = 0, search = "" }) {
         let query = `
-            SELECT dp.*, u.phone_number, u.email, u.full_name, u.avatar_url, u.rating_avg, u.total_trips_completed, u.is_driver_verified, u.status as user_status
+            SELECT dp.*,
+                   u.phone_number,
+                   u.email,
+                   u.full_name,
+                   u.avatar_url,
+                   u.gender,
+                   u.auth_provider,
+                   (u.google_sub IS NOT NULL) as is_google_linked,
+                   u.rating_avg,
+                   u.total_trips_completed,
+                   u.is_driver_verified,
+                   u.status as user_status
             FROM driver_profiles dp
             JOIN users u ON dp.user_id = u.id
             WHERE 1=1
@@ -579,6 +601,22 @@ const DriverModel = {
             [driverUserId, maxDepth]
         );
         return res.rows;
+    },
+
+    async getReferralStats(driverUserId) {
+        const res = await db.query(
+            `SELECT
+                (SELECT COUNT(*)::int FROM users WHERE referred_by_user_id = $1) AS direct_referrals_count,
+                (SELECT COUNT(*)::int FROM driver_referral_tree WHERE ancestor_driver_id = $1) AS total_downlines_count,
+                (SELECT COUNT(*)::int FROM driver_referral_tree WHERE descendant_driver_id = $1) AS uplines_count`,
+            [driverUserId]
+        );
+        const row = res.rows[0] || {};
+        return {
+            direct_referrals_count: Number(row.direct_referrals_count || 0),
+            total_downlines_count: Number(row.total_downlines_count || 0),
+            uplines_count: Number(row.uplines_count || 0)
+        };
     }
 };
 

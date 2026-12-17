@@ -10,7 +10,7 @@ const SupportModel = require("../models/support.model");
 const SettlementModel = require("../models/settlement.model");
 const SettlementService = require("../services/settlement.service");
 const identityDbHelper = require("../config/identityDb");
-const { normalizeUuid } = require("../utils/validation");
+const { isValidUuid, normalizeUuid } = require("../utils/validation");
 const db = require("../config/db");
 const { success, error } = require("../utils/response");
 
@@ -33,6 +33,98 @@ identityDb.on("error", (err) => {
 const titleStatus = (value) => String(value || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 const enumStatus = (value) => String(value || "").trim().toLowerCase().replace(/\s+/g, "_");
 
+async function fetchRoleBookings({ roleColumn, userId, counterpartColumn, limit }) {
+    const isDriver = roleColumn === "driver_user_id";
+    const summaryAmountExpr = isDriver
+        ? "GREATEST(0, COALESCE(rs.agreed_fare, r.agreed_fare, r.passenger_proposed_fare, 0) - COALESCE(rs.commission_charged, 0))"
+        : "COALESCE(rs.agreed_fare, r.agreed_fare, r.passenger_proposed_fare, 0)";
+    const summaryAlias = isDriver ? "total_earnings" : "total_spent";
+
+    const [summaryRes, ridesRes] = await Promise.all([
+        db.query(
+            `SELECT
+                COUNT(*)::int AS total_rides,
+                COUNT(*) FILTER (WHERE r.status = 'completed')::int AS completed_rides,
+                COUNT(*) FILTER (WHERE r.status::text LIKE 'cancelled%')::int AS cancelled_rides,
+                COALESCE(SUM(
+                    CASE
+                        WHEN r.status = 'completed' THEN ${summaryAmountExpr}
+                        ELSE 0
+                    END
+                ), 0) AS ${summaryAlias}
+             FROM rides r
+             LEFT JOIN ride_settlements rs ON rs.ride_id = r.id
+             WHERE r.${roleColumn} = $1`,
+            [userId]
+        ),
+        db.query(
+            `SELECT r.id, r.order_id, r.service_type, r.passenger_user_id, r.driver_user_id,
+                    r.vehicle_type_code, r.pickup_address, r.destination_address,
+                    r.agreed_fare, r.passenger_proposed_fare, r.status,
+                    r.payment_method, r.payment_status, r.created_at, r.completed_at,
+                    COALESCE(rs.commission_charged, 0) AS commission_charged
+             FROM rides r
+             LEFT JOIN ride_settlements rs ON rs.ride_id = r.id
+             WHERE r.${roleColumn} = $1
+             ORDER BY r.created_at DESC
+             LIMIT $2`,
+            [userId, limit]
+        )
+    ]);
+
+    const counterpartIds = ridesRes.rows
+        .map((row) => row[counterpartColumn])
+        .filter(Boolean);
+    const usersById = counterpartIds.length
+        ? await identityDbHelper.findUsersContactsByIds(counterpartIds)
+        : {};
+
+    const ridesByType = {
+        cab: [],
+        "city-to-city": [],
+        parcel: [],
+        freight: [],
+        rental: []
+    };
+
+    for (const row of ridesRes.rows) {
+        const tabKey = row.service_type === "city_to_city" ? "city-to-city" : row.service_type;
+        if (!ridesByType[tabKey]) continue;
+
+        const cKey = row[counterpartColumn] ? normalizeUuid(row[counterpartColumn]) : "";
+        const counterpart = cKey ? usersById[cKey] : null;
+        const counterpartName = counterpart?.full_name || counterpart?.phone_number || (isDriver ? row.pickup_address : null) || "—";
+
+        ridesByType[tabKey].push({
+            id: row.id,
+            orderId: row.order_id,
+            serviceType: tabKey,
+            date: row.created_at,
+            ...(isDriver ? { customer: counterpartName } : { driver: counterpartName }),
+            pickup: row.pickup_address,
+            dropoff: row.destination_address || "—",
+            vehicle: row.vehicle_type_code ? titleStatus(row.vehicle_type_code) : "—",
+            rideStatus: titleStatus(row.status),
+            rawStatus: row.status,
+            total: Number(row.agreed_fare ?? row.passenger_proposed_fare ?? 0),
+            commissionCharged: Number(row.commission_charged || 0),
+            paymentMethod: row.payment_method || "cash",
+            paymentStatus: row.payment_status || (row.status === "completed" ? "paid" : "pending")
+        });
+    }
+
+    const s = summaryRes.rows[0] || {};
+    return {
+        summary: {
+            total_rides: Number(s.total_rides || 0),
+            completed_rides: Number(s.completed_rides || 0),
+            cancelled_rides: Number(s.cancelled_rides || 0),
+            [summaryAlias]: Number(s[summaryAlias] || 0)
+        },
+        rides_by_type: ridesByType
+    };
+}
+
 const AdminRideController = {
     // GET /api/v1/admin/bookings
     async listBookings(req, res) {
@@ -46,6 +138,50 @@ const AdminRideController = {
             });
 
             return success(res, "Bookings retrieved", rides);
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    },
+
+    // GET /api/v1/admin/bookings/driver/:driverUserId
+    async listDriverBookings(req, res) {
+        try {
+            const driverUserId = normalizeUuid(req.params.driverUserId);
+            if (!isValidUuid(driverUserId)) {
+                return error(res, "Valid driver_user_id UUID is required", 400);
+            }
+
+            const rawLimit = parseInt(req.query?.limit, 10);
+            const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 100;
+            const data = await fetchRoleBookings({
+                roleColumn: "driver_user_id",
+                userId: driverUserId,
+                counterpartColumn: "passenger_user_id",
+                limit
+            });
+            return success(res, "Driver bookings retrieved", data);
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    },
+
+    // GET /api/v1/admin/bookings/customer/:customerUserId
+    async listCustomerBookings(req, res) {
+        try {
+            const customerUserId = normalizeUuid(req.params.customerUserId);
+            if (!isValidUuid(customerUserId)) {
+                return error(res, "Valid customer_user_id UUID is required", 400);
+            }
+
+            const rawLimit = parseInt(req.query?.limit, 10);
+            const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 100;
+            const data = await fetchRoleBookings({
+                roleColumn: "passenger_user_id",
+                userId: customerUserId,
+                counterpartColumn: "driver_user_id",
+                limit
+            });
+            return success(res, "Customer bookings retrieved", data);
         } catch (err) {
             return error(res, err.message, 500);
         }

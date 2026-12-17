@@ -326,6 +326,75 @@ const PayoutController = {
         } finally {
             client.release();
         }
+    },
+
+    // GET /api/v1/payouts/bank-account (Driver retrieves saved bank account & payout history)
+    async getBankAccount(req, res) {
+        try {
+            const [bankAccount, payouts] = await Promise.all([
+                PayoutModel.getBankAccountByUserId(req.user.id),
+                PayoutModel.listPayoutsByDriverUserId(req.user.id, { limit: 20 })
+            ]);
+            return success(res, "Driver bank account retrieved", {
+                bank_account: bankAccount,
+                payout_history: payouts.map((row) => ({ ...row, status: titleStatus(row.status) }))
+            });
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    },
+
+    // PUT /api/v1/payouts/bank-account (Driver saves or updates bank account details)
+    async upsertBankAccount(req, res) {
+        try {
+            const { bank_name, account_title, account_number, iban, branch } = req.body || {};
+
+            const cleanBankName = String(bank_name || "").trim();
+            const cleanTitle = String(account_title || "").trim();
+            const cleanAccNo = account_number !== undefined && account_number !== null && String(account_number).trim() !== ""
+                ? String(account_number).trim()
+                : null;
+            const cleanIban = iban !== undefined && iban !== null && String(iban).trim() !== ""
+                ? String(iban).trim().toUpperCase()
+                : null;
+            const cleanBranch = branch !== undefined && branch !== null && String(branch).trim() !== ""
+                ? String(branch).trim()
+                : null;
+
+            if (!cleanBankName || cleanBankName.length > 100) {
+                return error(res, "bank_name is required (max 100 characters)", 400);
+            }
+            if (!cleanTitle || cleanTitle.length > 100) {
+                return error(res, "account_title is required (max 100 characters)", 400);
+            }
+            if (!cleanAccNo && !cleanIban) {
+                return error(res, "At least one of account_number or iban is required", 400);
+            }
+            if (cleanAccNo && cleanAccNo.length > 50) {
+                return error(res, "account_number cannot exceed 50 characters", 400);
+            }
+            if (cleanIban && cleanIban.length > 50) {
+                return error(res, "iban cannot exceed 50 characters", 400);
+            }
+            if (cleanBranch && cleanBranch.length > 120) {
+                return error(res, "branch cannot exceed 120 characters", 400);
+            }
+
+            const saved = await PayoutModel.upsertBankAccount({
+                driver_user_id: req.user.id,
+                bank_name: cleanBankName,
+                account_title: cleanTitle,
+                account_number: cleanAccNo,
+                iban: cleanIban,
+                branch: cleanBranch
+            });
+
+            return success(res, "Bank account saved successfully", {
+                bank_account: saved
+            });
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
     }
 };
 

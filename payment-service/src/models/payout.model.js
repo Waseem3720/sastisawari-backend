@@ -13,6 +13,30 @@ async function ensurePayoutColumns() {
     }
 }
 
+let bankTableEnsured = false;
+async function ensureBankTable() {
+    if (bankTableEnsured) return;
+    bankTableEnsured = true;
+    try {
+        await db.query(`CREATE TABLE IF NOT EXISTS driver_bank_accounts (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            driver_user_id UUID UNIQUE NOT NULL,
+            bank_name VARCHAR(100) NOT NULL,
+            account_title VARCHAR(100) NOT NULL,
+            account_number VARCHAR(50),
+            iban VARCHAR(50),
+            branch VARCHAR(120),
+            is_verified BOOLEAN DEFAULT FALSE,
+            verified_by_admin_id UUID,
+            verified_at TIMESTAMP WITH TIME ZONE,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        )`);
+    } catch {
+        // Ignore if database not ready
+    }
+}
+
 const PayoutModel = {
     async createPayoutRequest({ driver_user_id, amount, payout_method, bank_name = null, account_title, account_number_iban }, client = db) {
         await ensurePayoutColumns();
@@ -97,6 +121,80 @@ const PayoutModel = {
             ]
         );
         return res.rows[0] || null;
+    },
+
+    async getBankAccountByUserId(driverUserId) {
+        await ensureBankTable();
+        const res = await db.query(
+            `SELECT id, driver_user_id, bank_name, account_title, account_number,
+                    iban, branch, is_verified, verified_at, created_at, updated_at
+             FROM driver_bank_accounts
+             WHERE driver_user_id = $1
+             LIMIT 1`,
+            [driverUserId]
+        );
+        return res.rows[0] || null;
+    },
+
+    async upsertBankAccount({ driver_user_id, bank_name, account_title, account_number = null, iban = null, branch = null }) {
+        await ensureBankTable();
+        const res = await db.query(
+            `INSERT INTO driver_bank_accounts (
+                driver_user_id, bank_name, account_title, account_number, iban, branch, is_verified
+             ) VALUES ($1, $2, $3, $4, $5, $6, FALSE)
+             ON CONFLICT (driver_user_id) DO UPDATE SET
+                bank_name = EXCLUDED.bank_name,
+                account_title = EXCLUDED.account_title,
+                account_number = EXCLUDED.account_number,
+                iban = EXCLUDED.iban,
+                branch = EXCLUDED.branch,
+                is_verified = CASE
+                    WHEN driver_bank_accounts.bank_name IS DISTINCT FROM EXCLUDED.bank_name
+                      OR driver_bank_accounts.account_title IS DISTINCT FROM EXCLUDED.account_title
+                      OR driver_bank_accounts.account_number IS DISTINCT FROM EXCLUDED.account_number
+                      OR driver_bank_accounts.iban IS DISTINCT FROM EXCLUDED.iban
+                      OR driver_bank_accounts.branch IS DISTINCT FROM EXCLUDED.branch
+                    THEN FALSE
+                    ELSE driver_bank_accounts.is_verified
+                END,
+                verified_by_admin_id = CASE
+                    WHEN driver_bank_accounts.bank_name IS DISTINCT FROM EXCLUDED.bank_name
+                      OR driver_bank_accounts.account_title IS DISTINCT FROM EXCLUDED.account_title
+                      OR driver_bank_accounts.account_number IS DISTINCT FROM EXCLUDED.account_number
+                      OR driver_bank_accounts.iban IS DISTINCT FROM EXCLUDED.iban
+                      OR driver_bank_accounts.branch IS DISTINCT FROM EXCLUDED.branch
+                    THEN NULL
+                    ELSE driver_bank_accounts.verified_by_admin_id
+                END,
+                verified_at = CASE
+                    WHEN driver_bank_accounts.bank_name IS DISTINCT FROM EXCLUDED.bank_name
+                      OR driver_bank_accounts.account_title IS DISTINCT FROM EXCLUDED.account_title
+                      OR driver_bank_accounts.account_number IS DISTINCT FROM EXCLUDED.account_number
+                      OR driver_bank_accounts.iban IS DISTINCT FROM EXCLUDED.iban
+                      OR driver_bank_accounts.branch IS DISTINCT FROM EXCLUDED.branch
+                    THEN NULL
+                    ELSE driver_bank_accounts.verified_at
+                END,
+                updated_at = CURRENT_TIMESTAMP
+             RETURNING id, driver_user_id, bank_name, account_title, account_number,
+                       iban, branch, is_verified, verified_at, created_at, updated_at`,
+            [driver_user_id, bank_name, account_title, account_number, iban, branch]
+        );
+        return res.rows[0];
+    },
+
+    async listPayoutsByDriverUserId(driverUserId, { limit = 20 } = {}) {
+        await ensurePayoutColumns();
+        const res = await db.query(
+            `SELECT id, amount, payout_method, bank_name, account_title, account_number_iban,
+                    status, rejection_reason, processed_at, created_at
+             FROM payout_requests
+             WHERE driver_user_id = $1
+             ORDER BY created_at DESC
+             LIMIT $2`,
+            [driverUserId, limit]
+        );
+        return res.rows;
     }
 };
 

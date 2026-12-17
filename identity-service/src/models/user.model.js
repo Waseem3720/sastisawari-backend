@@ -173,10 +173,13 @@ const UserModel = {
         return res.rows[0];
     },
 
-    async listCustomers({ limit = 20, offset = 0, search = "" }) {
-        let query = `SELECT id, full_name AS name, phone_number AS phone, email, gender, avatar_url AS image,
-                            status, (status = 'active') AS active,
-                            rating_avg AS rating, total_trips_completed AS rides, referral_code, created_at AS "memberSince"
+    async listCustomers({ limit = 100, offset = 0, search = "" }) {
+        let query = `SELECT id, full_name AS name, phone_number AS phone, email, gender, date_of_birth,
+                            avatar_url AS image, status, (status = 'active') AS active,
+                            auth_provider, (google_sub IS NOT NULL) AS is_google_linked,
+                            is_phone_verified, is_email_verified,
+                            rating_avg AS rating, total_trips_completed AS rides,
+                            referral_code, created_at AS "memberSince"
                      FROM users
                      WHERE primary_role = 'passenger'`;
         const params = [];
@@ -191,6 +194,73 @@ const UserModel = {
 
         const res = await db.query(query, params);
         return res.rows;
+    },
+
+    async findCustomerById(id) {
+        const res = await db.query(
+            `SELECT id, full_name, phone_number, email, gender, date_of_birth, avatar_url,
+                    status, (status = 'active') AS active, auth_provider,
+                    (google_sub IS NOT NULL) AS is_google_linked,
+                    is_phone_verified, is_email_verified,
+                    rating_avg, total_trips_completed, referral_code,
+                    referred_by_user_id, created_at, updated_at
+             FROM users
+             WHERE id = $1 AND primary_role = 'passenger'
+             LIMIT 1`,
+            [id]
+        );
+        return res.rows[0] || null;
+    },
+
+    async updateCustomerAdmin(id, { full_name, phone_number, email, gender, avatar_url, is_email_verified }) {
+        const setClauses = ["updated_at = CURRENT_TIMESTAMP"];
+        const params = [id];
+
+        if (full_name !== undefined) {
+            params.push(full_name || null);
+            setClauses.push(`full_name = $${params.length}`);
+        }
+        if (phone_number !== undefined) {
+            params.push(phone_number || null);
+            setClauses.push(`phone_number = $${params.length}`);
+        }
+        if (email !== undefined) {
+            params.push(email ? String(email).trim().toLowerCase() : null);
+            setClauses.push(`email = $${params.length}`);
+        }
+        if (typeof is_email_verified === "boolean") {
+            params.push(is_email_verified);
+            setClauses.push(`is_email_verified = $${params.length}`);
+        }
+        if (gender !== undefined) {
+            params.push(gender || null);
+            setClauses.push(`gender = $${params.length}`);
+        }
+        if (avatar_url !== undefined) {
+            params.push(avatar_url || null);
+            setClauses.push(`avatar_url = $${params.length}`);
+        }
+
+        const res = await db.query(
+            `UPDATE users
+             SET ${setClauses.join(", ")}
+             WHERE id = $1 AND primary_role = 'passenger'
+             RETURNING id, full_name, phone_number, email, gender, date_of_birth, avatar_url,
+                       status, (status = 'active') AS active, auth_provider,
+                       (google_sub IS NOT NULL) AS is_google_linked,
+                       is_phone_verified, is_email_verified,
+                       rating_avg, total_trips_completed, referral_code, created_at, updated_at`,
+            params
+        );
+        return res.rows[0] || null;
+    },
+
+    async deleteCustomer(id) {
+        const res = await db.query(
+            "DELETE FROM users WHERE id = $1 AND primary_role = 'passenger' RETURNING id",
+            [id]
+        );
+        return res.rows[0] || null;
     },
 
     // Emergency Contacts

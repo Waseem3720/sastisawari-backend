@@ -6,6 +6,8 @@ const { adminAuthMiddleware } = require("../middleware/auth.middleware");
 // Admin Booking Dispatches & History
 router.get("/admin/bookings", adminAuthMiddleware, AdminRideController.listBookings);
 router.get("/admin/bookings/detail/:orderId", adminAuthMiddleware, AdminRideController.getBookingDetail);
+router.get("/admin/bookings/driver/:driverUserId", adminAuthMiddleware, AdminRideController.listDriverBookings);
+router.get("/admin/bookings/customer/:customerUserId", adminAuthMiddleware, AdminRideController.listCustomerBookings);
 router.post("/admin/bookings/:id/override-status", adminAuthMiddleware, AdminRideController.overrideStatus);
 
 // Master Catalogs & Zones
