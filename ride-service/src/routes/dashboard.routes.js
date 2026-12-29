@@ -168,37 +168,94 @@ GENERIC.forEach((type) => {
     });
 });
 
+function computeWeeklyDelta(currentValue, previousValue) {
+    const curr = Number(currentValue || 0);
+    const prev = Number(previousValue || 0);
+
+    if (curr === 0 && prev === 0) {
+        return { delta: "0%", deltaLabel: "vs last week", trend: "flat" };
+    }
+    if (prev <= 0 && curr > 0) {
+        return { delta: "Up from 0", deltaLabel: "vs last week", trend: "up" };
+    }
+    const pct = Math.round(((curr - prev) / prev) * 100);
+    if (pct > 0) {
+        return { delta: `+${pct}%`, deltaLabel: "vs last week", trend: "up" };
+    }
+    if (pct < 0) {
+        return { delta: `-${Math.abs(pct)}%`, deltaLabel: "vs last week", trend: "down" };
+    }
+    return { delta: "0%", deltaLabel: "vs last week", trend: "flat" };
+}
+
 // GET /api/v1/admin/dashboard/stats
 router.get("/admin/dashboard/stats", adminAuthMiddleware, async (req, res) => {
     try {
         const rides = (await db.query(
             `SELECT count(*)::int AS total,
+                    count(*) FILTER (WHERE created_at >= NOW() - interval '7 days')::int AS bookings_curr_7d,
+                    count(*) FILTER (WHERE created_at >= NOW() - interval '14 days' AND created_at < NOW() - interval '7 days')::int AS bookings_prev_7d,
                     count(*) FILTER (WHERE status = 'completed')::int AS completed,
                     count(*) FILTER (WHERE status = 'ongoing')::int AS ongoing,
-                    coalesce(sum(agreed_fare) FILTER (WHERE status = 'completed'), 0) AS earnings
+                    coalesce(sum(agreed_fare) FILTER (WHERE status = 'completed'), 0) AS earnings,
+                    coalesce(sum(agreed_fare) FILTER (WHERE status = 'completed' AND COALESCE(completed_at, created_at) >= NOW() - interval '7 days'), 0) AS earnings_curr_7d,
+                    coalesce(sum(agreed_fare) FILTER (WHERE status = 'completed' AND COALESCE(completed_at, created_at) >= NOW() - interval '14 days' AND COALESCE(completed_at, created_at) < NOW() - interval '7 days'), 0) AS earnings_prev_7d
              FROM rides`
         )).rows[0];
 
         let drivers = 0;
+        let driversCurr7d = 0;
+        let driversPrev7d = 0;
         let customers = 0;
+        let customersCurr7d = 0;
+        let customersPrev7d = 0;
         try {
-            drivers = (await identityDb.query("SELECT count(*)::int AS c FROM driver_profiles")).rows[0].c;
-            customers = (await identityDb.query("SELECT count(*)::int AS c FROM users WHERE primary_role = 'passenger'")).rows[0].c;
+            const driverRow = (await identityDb.query(
+                `SELECT count(*)::int AS c,
+                        count(*) FILTER (WHERE created_at >= NOW() - interval '7 days')::int AS curr_7d,
+                        count(*) FILTER (WHERE created_at >= NOW() - interval '14 days' AND created_at < NOW() - interval '7 days')::int AS prev_7d
+                 FROM driver_profiles`
+            )).rows[0];
+            drivers = driverRow.c;
+            driversCurr7d = driverRow.curr_7d;
+            driversPrev7d = driverRow.prev_7d;
+
+            const customerRow = (await identityDb.query(
+                `SELECT count(*)::int AS c,
+                        count(*) FILTER (WHERE created_at >= NOW() - interval '7 days')::int AS curr_7d,
+                        count(*) FILTER (WHERE created_at >= NOW() - interval '14 days' AND created_at < NOW() - interval '7 days')::int AS prev_7d
+                 FROM users WHERE primary_role = 'passenger'`
+            )).rows[0];
+            customers = customerRow.c;
+            customersCurr7d = customerRow.curr_7d;
+            customersPrev7d = customerRow.prev_7d;
         } catch { /* identity DB reachable na ho to 0 */ }
 
         let reserves = 0;
+        let reservesNet7d = 0;
         try {
-            reserves = (await paymentDb.query("SELECT coalesce(sum(current_balance), 0) AS s FROM wallets")).rows[0].s;
+            reserves = Number((await paymentDb.query("SELECT coalesce(sum(current_balance), 0) AS s FROM wallets")).rows[0].s || 0);
+            reservesNet7d = Number((await paymentDb.query(
+                `SELECT coalesce(sum(CASE WHEN txn_type = 'credit' THEN amount ELSE -amount END), 0) AS net_7d
+                 FROM wallet_transactions
+                 WHERE created_at >= NOW() - interval '7 days'`
+            )).rows[0].net_7d || 0);
         } catch { /* payment DB reachable na ho to 0 */ }
 
         const money = (n) => `Rs ${Number(n || 0).toLocaleString()}`;
+        const bookingsDelta = computeWeeklyDelta(rides.bookings_curr_7d, rides.bookings_prev_7d);
+        const driversDelta = computeWeeklyDelta(driversCurr7d, driversPrev7d);
+        const customersDelta = computeWeeklyDelta(customersCurr7d, customersPrev7d);
+        const earningsDelta = computeWeeklyDelta(rides.earnings_curr_7d, rides.earnings_prev_7d);
+        const prevReserves = Math.max(0, reserves - reservesNet7d);
+        const reservesDelta = computeWeeklyDelta(reserves, prevReserves);
 
         return success(res, "Dashboard stats retrieved", [
-            { id: "total-bookings", label: "Total Bookings", value: String(rides.total), icon: "bookings", to: "/booking-history/cab" },
-            { id: "total-drivers", label: "Active Drivers", value: String(drivers), icon: "drivers", to: "/drivers/all" },
-            { id: "total-customers", label: "Total Customers", value: String(customers), icon: "customers", to: "/customers" },
-            { id: "platform-earnings", label: "Platform Earnings", value: money(rides.earnings), icon: "earnings", to: "/booking-history/cab" },
-            { id: "wallet-reserves", label: "Wallet Reserves", value: money(reserves), icon: "wallet", to: "/services/payout-requests" }
+            { id: "total-bookings", label: "Total Bookings", value: String(rides.total), icon: "bookings", to: "/booking-history/cab", ...bookingsDelta },
+            { id: "total-drivers", label: "Active Drivers", value: String(drivers), icon: "drivers", to: "/drivers/all", ...driversDelta },
+            { id: "total-customers", label: "Total Customers", value: String(customers), icon: "customers", to: "/customers", ...customersDelta },
+            { id: "platform-earnings", label: "Platform Earnings", value: money(rides.earnings), icon: "earnings", to: "/booking-history/cab", ...earningsDelta },
+            { id: "wallet-reserves", label: "Wallet Reserves", value: money(reserves), icon: "wallet", to: "/services/payout-requests", ...reservesDelta }
         ]);
     } catch (err) {
         return error(res, err.message, 500);
@@ -449,11 +506,15 @@ Object.entries(BOOKING_TYPES).forEach(([slug, enumValue]) => {
                     rideType: row.ride_type ? `City to City ${String(row.ride_type).replace(/\b\w/g, (c) => c.toUpperCase())}` : "—",
                     total: row.agreed_fare ?? row.passenger_proposed_fare,
                     rideStatus: String(row.status || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
-                    paymentStatus: row.status === "completed" ? "Paid" : "Pending",
+                    paymentStatus: row.payment_status
+                        ? String(row.payment_status).replace(/\b\w/g, (c) => c.toUpperCase())
+                        : (row.status === "completed" ? "Paid" : "Pending"),
                     serviceType: slug,
                     pickup: row.origin_city_name || row.pickup_address,
                     dropoff: row.destination_city_name || row.destination_address,
-                    paymentMethod: "cash"
+                    paymentMethod: row.payment_method
+                        ? String(row.payment_method).replace(/\b\w/g, (c) => c.toUpperCase())
+                        : "Cash"
                 }));
                 return success(res, "Bookings retrieved", data);
             }
@@ -853,10 +914,31 @@ Object.entries(BOOKING_TYPES).forEach(([slug, enumValue]) => {
     });
 });
 
-// Collection delete DELETE /admin/bookings/:id (booking history row remove)
+// Collection delete DELETE /admin/bookings/:type/:id & DELETE /admin/bookings/:id
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+router.delete("/admin/bookings/:type/:id", adminAuthMiddleware, async (req, res) => {
+    try {
+        const enumValue = BOOKING_TYPES[req.params.type];
+        if (!enumValue) return error(res, "Invalid booking type", 400);
+        const bookingId = String(req.params.id || "").trim();
+        if (!UUID_REGEX.test(bookingId)) return error(res, "Valid booking ID UUID is required", 400);
+        const result = await db.query(
+            "DELETE FROM rides WHERE id = $1 AND service_type = $2 RETURNING id",
+            [bookingId, enumValue]
+        );
+        if (!result.rows[0]) return error(res, "Booking not found", 404);
+        return success(res, "Booking deleted");
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
 router.delete("/admin/bookings/:id", adminAuthMiddleware, async (req, res) => {
     try {
-        const result = await db.query("DELETE FROM rides WHERE id = $1 RETURNING id", [req.params.id]);
+        const bookingId = String(req.params.id || "").trim();
+        if (!UUID_REGEX.test(bookingId)) return error(res, "Valid booking ID UUID is required", 400);
+        const result = await db.query("DELETE FROM rides WHERE id = $1 RETURNING id", [bookingId]);
         if (!result.rows[0]) return error(res, "Booking not found", 404);
         return success(res, "Booking deleted");
     } catch (err) {

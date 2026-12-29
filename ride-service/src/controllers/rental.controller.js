@@ -153,17 +153,23 @@ const RentalController = {
     async adminUpdateSettings(req, res) {
         try {
             const body = req.body || {};
+            const patch = { ...body };
             if (Array.isArray(body.allowed_vehicle_codes)) {
+                const validCodes = [];
                 for (const code of body.allowed_vehicle_codes) {
                     const clean = normalizeVehicleCode(code);
-                    if (!clean) continue;
+                    if (!clean || validCodes.includes(clean)) continue;
                     const vt = await identityDb.findVehicleTypeByCode(clean);
-                    if (!vt) {
-                        return error(res, `Unknown vehicle_type_code "${clean}" in allowed_vehicle_codes`, 400);
+                    if (vt) {
+                        validCodes.push(normalizeVehicleCode(vt.code));
                     }
                 }
+                if (validCodes.length === 0) {
+                    return error(res, "Select at least one active vehicle category from Vehicle Types", 400);
+                }
+                patch.allowed_vehicle_codes = validCodes;
             }
-            const saved = await RentalModel.upsertSettings(body);
+            const saved = await RentalModel.upsertSettings(patch);
             return success(res, "Rental settings saved", saved);
         } catch (err) {
             return error(res, err.message, err.statusCode || 500);

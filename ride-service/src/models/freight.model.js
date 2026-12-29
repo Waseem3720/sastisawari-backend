@@ -313,7 +313,7 @@ const FreightModel = {
         }
         const [res, svcRes] = await Promise.all([
             client.query("SELECT * FROM freight_settings WHERE singleton_key = 'default' LIMIT 1"),
-            ServiceModel.getServiceByKeyOrId("svc-freight").catch(() => null)
+            ServiceModel.getService("svc-freight").catch(() => null)
         ]);
         return mapSettingsRow(res.rows[0] || null, svcRes);
     },
