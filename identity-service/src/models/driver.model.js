@@ -526,10 +526,12 @@ const DriverModel = {
                     u.full_name,
                     u.avatar_url,
                     u.rating_avg,
+                    u.status,
                     u.is_driver_verified,
                     dp.id AS driver_profile_id,
                     dp.driver_tier,
-                    dp.approval_status
+                    dp.approval_status,
+                    dp.is_online
              FROM users u
              LEFT JOIN driver_profiles dp ON dp.user_id = u.id
              WHERE u.id = ANY($1::uuid[])`,
@@ -551,8 +553,10 @@ const DriverModel = {
                 full_name: row.full_name || null,
                 avatar_url: row.avatar_url || null,
                 rating_avg: row.rating_avg != null ? Number(row.rating_avg) : null,
+                status: row.status || null,
                 driver_tier: row.driver_tier || null,
                 is_driver_verified: Boolean(row.is_driver_verified),
+                is_online: Boolean(row.is_online),
                 approval_status: row.approval_status || null,
                 vehicle
             };

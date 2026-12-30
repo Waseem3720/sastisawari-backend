@@ -100,17 +100,33 @@ const AdminLocationController = {
                 fetchActiveRidesForDrivers(driverUserIds, currentRideIds)
             ]);
 
-            const enriched = onlineDrivers.map((row) => {
+            const identityLookupAvailable = identityMap !== null;
+            const staleOrOfflineIds = [];
+            const enriched = [];
+
+            for (const row of onlineDrivers) {
                 const driverKey = normalizeUuid(row.driver_user_id);
                 const rideKey = row.current_ride_id ? normalizeUuid(row.current_ride_id) : "";
-                const identity = identityMap[driverKey] || null;
+                const identity = identityLookupAvailable ? (identityMap[driverKey] || null) : null;
                 const activeRide = rideContext.by_driver_id[driverKey]
                     || (rideKey ? rideContext.by_ride_id[rideKey] : null)
                     || null;
-                const effectiveRideId = activeRide?.id || row.current_ride_id || null;
+                const effectiveRideId = activeRide?.id
+                    || (!rideContext.available ? (row.current_ride_id || null) : null);
                 const isOnActiveRide = Boolean(activeRide || effectiveRideId);
 
-                return {
+                if (identityLookupAvailable) {
+                    const isVerifiedActive = Boolean(
+                        identity && identity.status === "active" && identity.is_driver_verified
+                    );
+                    const isTrulyOnline = isVerifiedActive && (Boolean(identity.is_online) || isOnActiveRide);
+                    if (!isTrulyOnline) {
+                        staleOrOfflineIds.push(driverKey);
+                        continue;
+                    }
+                }
+
+                enriched.push({
                     ...row,
                     latitude: row.latitude != null ? Number(row.latitude) : null,
                     longitude: row.longitude != null ? Number(row.longitude) : null,
@@ -125,8 +141,12 @@ const AdminLocationController = {
                     is_on_active_ride: isOnActiveRide,
                     availability_status: isOnActiveRide ? "on_ride" : "available",
                     active_ride: activeRide
-                };
-            });
+                });
+            }
+
+            if (staleOrOfflineIds.length) {
+                void LocationModel.markDriversOffline(staleOrOfflineIds).catch(() => {});
+            }
 
             return success(res, "Live online driver locations retrieved", enriched);
         } catch (err) {

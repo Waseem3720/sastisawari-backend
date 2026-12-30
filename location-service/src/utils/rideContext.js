@@ -112,7 +112,7 @@ async function fetchOnlineDriversIdentityContext(userIds = []) {
         return data && typeof data === "object" ? data : {};
     } catch (err) {
         console.warn("Identity enrichment unavailable for online-map:", err.message);
-        return {};
+        return null;
     }
 }
 
@@ -120,7 +120,7 @@ async function fetchActiveRidesForDrivers(driverIds = [], rideIds = []) {
     const cleanDriverIds = [...new Set((driverIds || []).map(normalizeUuid).filter(isValidUuid))];
     const cleanRideIds = [...new Set((rideIds || []).map(normalizeUuid).filter(isValidUuid))];
     if (cleanDriverIds.length === 0 && cleanRideIds.length === 0) {
-        return { by_driver_id: {}, by_ride_id: {} };
+        return { available: true, by_driver_id: {}, by_ride_id: {} };
     }
     try {
         const data = await postInternalContext(
@@ -130,12 +130,13 @@ async function fetchActiveRidesForDrivers(driverIds = [], rideIds = []) {
             "RIDE_SERVICE_URL"
         );
         return {
+            available: true,
             by_driver_id: data?.by_driver_id || {},
             by_ride_id: data?.by_ride_id || {}
         };
     } catch (err) {
         console.warn("Ride enrichment unavailable for online-map:", err.message);
-        return { by_driver_id: {}, by_ride_id: {} };
+        return { available: false, by_driver_id: {}, by_ride_id: {} };
     }
 }
 

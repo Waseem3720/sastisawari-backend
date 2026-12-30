@@ -1,5 +1,7 @@
 const db = require("../config/db");
 
+const ONLINE_PING_TTL_MINUTES = Math.max(1, Number(process.env.ONLINE_PING_TTL_MINUTES) || 15);
+
 const LocationModel = {
     // High-frequency driver GPS ping UPSERT
     async upsertLocation({
@@ -45,16 +47,24 @@ const LocationModel = {
     },
 
     // PostGIS Spatial Proximity Search for Available Nearby Drivers
-    async findNearbyDrivers({ latitude, longitude, vehicle_type_code = null, radiusMeters, limit = 50 }) {
+    async findNearbyDrivers({
+        latitude,
+        longitude,
+        vehicle_type_code = null,
+        radiusMeters,
+        limit = 50,
+        maxStaleMinutes = ONLINE_PING_TTL_MINUTES
+    }) {
         let query = `
             SELECT driver_user_id, vehicle_type_code, latitude, longitude, heading_degrees, speed_kmh,
                    ST_Distance(geom::geography, ST_SetSRID(ST_MakePoint($2, $1), 4326)::geography) AS distance_meters
             FROM driver_locations
             WHERE is_online = TRUE
               AND current_ride_id IS NULL
+              AND last_ping_at >= NOW() - make_interval(mins => $4)
               AND ST_DWithin(geom::geography, ST_SetSRID(ST_MakePoint($2, $1), 4326)::geography, $3)
         `;
-        const params = [latitude, longitude, radiusMeters];
+        const params = [latitude, longitude, radiusMeters, maxStaleMinutes];
 
         if (vehicle_type_code) {
             params.push(vehicle_type_code);
@@ -68,14 +78,43 @@ const LocationModel = {
         return res.rows;
     },
 
-    // Admin Dashboard Live Map (All online drivers across Pakistan)
-    async getOnlineDriversMap() {
+    // Admin Dashboard Live Map (All active recently-pinged online drivers)
+    async getOnlineDriversMap({ maxStaleMinutes = ONLINE_PING_TTL_MINUTES } = {}) {
         const res = await db.query(
             `SELECT driver_user_id, vehicle_type_code, latitude, longitude, heading_degrees, speed_kmh, current_ride_id, last_ping_at
              FROM driver_locations
-             WHERE is_online = TRUE`
+             WHERE is_online = TRUE
+               AND (
+                   current_ride_id IS NOT NULL
+                   OR last_ping_at >= NOW() - make_interval(mins => $1)
+               )`,
+            [maxStaleMinutes]
         );
         return res.rows;
+    },
+
+    async markDriversOffline(driverUserIds = []) {
+        const ids = [...new Set((driverUserIds || []).map((id) => String(id || "").trim().toLowerCase()).filter(Boolean))];
+        if (!ids.length) return 0;
+        const res = await db.query(
+            `UPDATE driver_locations
+             SET is_online = FALSE
+             WHERE driver_user_id = ANY($1::uuid[])
+               AND is_online = TRUE`,
+            [ids]
+        );
+        return res.rowCount || 0;
+    },
+
+    async getDriverLocation(driverUserId) {
+        const res = await db.query(
+            `SELECT driver_user_id, vehicle_type_code, latitude, longitude, heading_degrees, speed_kmh, is_online, current_ride_id, last_ping_at
+             FROM driver_locations
+             WHERE driver_user_id = $1::uuid
+             LIMIT 1`,
+            [driverUserId]
+        );
+        return res.rows[0] || null;
     },
 
     async setDriverOnlineState(driverUserId, isOnline) {

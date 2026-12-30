@@ -163,6 +163,62 @@ const LocationController = {
         }
     },
 
+    // GET /api/v1/location/rides/:rideId/driver (Snapshot of assigned driver's live location for active ride)
+    async getRideDriverLocation(req, res) {
+        try {
+            const rideId = normalizeUuid(req.params.rideId);
+            if (!isValidUuid(rideId)) {
+                return error(res, "Valid rideId UUID is required", 400);
+            }
+
+            const context = await fetchRideContext(rideId);
+            const ride = context.ride;
+            const callerId = normalizeUuid(req.user.id);
+            const isPassenger = normalizeUuid(ride.passenger_user_id) === callerId;
+            const isAssignedDriver = Boolean(ride.driver_user_id) && normalizeUuid(ride.driver_user_id) === callerId;
+            const isStaff = ["admin", "dispatcher", "support", "manager"].includes(req.user.primary_role);
+
+            if (!isPassenger && !isAssignedDriver && !isStaff) {
+                return error(res, "Only trip participants can view live driver location", 403);
+            }
+
+            const driverUserId = ride.driver_user_id ? normalizeUuid(ride.driver_user_id) : null;
+            const isActiveTrip = Boolean(driverUserId && ACTIVE_TRIP_STATUSES.has(ride.status));
+            if (!isActiveTrip) {
+                return success(res, "Assigned driver live location retrieved", {
+                    ride_id: rideId,
+                    ride_status: ride.status,
+                    driver_user_id: driverUserId,
+                    tracking_active: false,
+                    latitude: null,
+                    longitude: null,
+                    heading_degrees: null,
+                    speed_kmh: null,
+                    vehicle_type_code: null,
+                    is_online: false,
+                    last_ping_at: null
+                });
+            }
+
+            const loc = await LocationModel.getDriverLocation(driverUserId);
+            return success(res, "Assigned driver live location retrieved", {
+                ride_id: rideId,
+                ride_status: ride.status,
+                driver_user_id: driverUserId,
+                tracking_active: true,
+                latitude: loc?.latitude ?? null,
+                longitude: loc?.longitude ?? null,
+                heading_degrees: loc?.heading_degrees ?? null,
+                speed_kmh: loc?.speed_kmh ?? null,
+                vehicle_type_code: loc?.vehicle_type_code || ride.vehicle_type_code || null,
+                is_online: Boolean(loc?.is_online),
+                last_ping_at: loc?.last_ping_at || null
+            });
+        } catch (err) {
+            return error(res, err.message, err.statusCode || 500);
+        }
+    },
+
     // GET /api/v1/location/breadcrumbs/:rideId
     async getBreadcrumbs(req, res) {
         try {
