@@ -78,6 +78,17 @@ const LocationModel = {
         return res.rows;
     },
 
+    async setDriverOnlineState(driverUserId, isOnline) {
+        const res = await db.query(
+            `UPDATE driver_locations
+             SET is_online = $2
+             WHERE driver_user_id = $1::uuid
+             RETURNING driver_user_id, is_online, last_ping_at`,
+            [driverUserId, Boolean(isOnline)]
+        );
+        return res.rows[0] || null;
+    },
+
     // Historical GPS Breadcrumbs during active trip
     async saveBreadcrumb({ ride_id, driver_user_id, latitude, longitude, speed_kmh }) {
         const res = await db.query(

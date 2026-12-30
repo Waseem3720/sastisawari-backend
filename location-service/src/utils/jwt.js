@@ -10,7 +10,11 @@ if (missing.length) {
 const JWT_SECRET = process.env.JWT_SECRET;
 const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET;
 const INTERNAL_ISSUER = "sastisawari-location-service";
-const INTERNAL_ISSUERS = ["sastisawari-ride-service", "sastisawari-location-service"];
+const INTERNAL_ISSUERS = [
+    "sastisawari-ride-service",
+    "sastisawari-location-service",
+    "sastisawari-identity-service"
+];
 const INTERNAL_AUDIENCE = "sastisawari-internal";
 
 function verifyToken(token) {

@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const paymentDb = require("../config/paymentDb");
+const { syncDriverOnlineLocation } = require("../utils/locationSync");
 
 const DRIVER_RIDE_SETTINGS_KEY = "sasti-sawari-driver-ride-settings";
 const WALLET_SYNC_RETRY_DELAYS_MS = [5000, 15000, 45000];
@@ -282,7 +283,11 @@ const DriverModel = {
              RETURNING *`,
             [userId, isOnline]
         );
-        return res.rows[0];
+        const updated = res.rows[0];
+        if (updated) {
+            void syncDriverOnlineLocation(userId, Boolean(updated.is_online));
+        }
+        return updated;
     },
 
     async updateApprovalStatus(driverProfileId, { status, rejection_reason = null, adminId = null }) {

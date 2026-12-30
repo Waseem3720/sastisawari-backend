@@ -1,12 +1,15 @@
 const express = require("express");
 const router = express.Router();
 const db = require("../config/db");
+const LocationModel = require("../models/location.model");
 const ChatModel = require("../models/chat.model");
 const TelephonyModel = require("../models/telephony.model");
 const { verifyInternalServiceToken } = require("../utils/jwt");
 const { sendPushToUser } = require("../utils/fcm");
 const { success, error } = require("../utils/response");
 const { markRideTrackingEnded } = require("../sockets/socket.handler");
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function normalizeId(value) {
     return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -26,23 +29,29 @@ function sanitizeEventPayload(payload = {}) {
     return next;
 }
 
-function internalServiceAuth(req, res, next) {
-    const authHeader = req.headers.authorization;
-    if (!authHeader) {
-        return error(res, "Internal service authorization token is required", 401);
-    }
-
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : authHeader;
-    try {
-        const decoded = verifyInternalServiceToken(token);
-        if (!decoded || decoded.internal_service !== "ride-service") {
-            return error(res, "Forbidden internal service principal", 403);
+function createInternalServiceAuth(allowedServices = ["ride-service"]) {
+    const allowed = new Set(allowedServices);
+    return (req, res, next) => {
+        const authHeader = req.headers.authorization;
+        if (!authHeader) {
+            return error(res, "Internal service authorization token is required", 401);
         }
-        return next();
-    } catch {
-        return error(res, "Invalid or expired internal service token", 401);
-    }
+
+        const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : authHeader;
+        try {
+            const decoded = verifyInternalServiceToken(token);
+            if (!decoded || !allowed.has(decoded.internal_service)) {
+                return error(res, "Forbidden internal service principal", 403);
+            }
+            return next();
+        } catch {
+            return error(res, "Invalid or expired internal service token", 401);
+        }
+    };
 }
+
+const internalServiceAuth = createInternalServiceAuth(["ride-service"]);
+const internalDriverSyncAuth = createInternalServiceAuth(["ride-service", "identity-service"]);
 
 router.get("/drivers/:id/location", internalServiceAuth, async (req, res) => {
     try {
@@ -53,6 +62,27 @@ router.get("/drivers/:id/location", internalServiceAuth, async (req, res) => {
             [driverId]
         );
         return success(res, "Driver location retrieved", result.rows[0] || null);
+    } catch (err) {
+        return error(res, err.message, 500);
+    }
+});
+
+router.post("/drivers/:id/online-state", internalDriverSyncAuth, async (req, res) => {
+    try {
+        const driverId = normalizeId(req.params.id);
+        if (!UUID_REGEX.test(driverId)) {
+            return error(res, "Valid driver UUID is required", 400);
+        }
+        const { is_online } = req.body || {};
+        if (typeof is_online !== "boolean") {
+            return error(res, "is_online boolean flag is required", 400);
+        }
+
+        const updated = await LocationModel.setDriverOnlineState(driverId, is_online);
+        return success(res, "Driver online state synced", {
+            updated: Boolean(updated),
+            location: updated
+        });
     } catch (err) {
         return error(res, err.message, 500);
     }

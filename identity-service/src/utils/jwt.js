@@ -12,7 +12,12 @@ const JWT_EXPIRES = process.env.JWT_EXPIRES;
 const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET;
 const ADMIN_JWT_EXPIRES = process.env.ADMIN_JWT_EXPIRES;
 
-const INTERNAL_ISSUERS = ["sastisawari-ride-service", "sastisawari-location-service"];
+const INTERNAL_ISSUER = "sastisawari-identity-service";
+const INTERNAL_ISSUERS = [
+    "sastisawari-ride-service",
+    "sastisawari-location-service",
+    "sastisawari-identity-service"
+];
 const INTERNAL_AUDIENCE = "sastisawari-internal";
 
 function generateToken(payload, expiresIn = JWT_EXPIRES) {
@@ -31,6 +36,18 @@ function verifyAdminToken(token) {
     return jwt.verify(token, ADMIN_JWT_SECRET);
 }
 
+function signInternalServiceToken() {
+    return jwt.sign(
+        { internal_service: "identity-service" },
+        ADMIN_JWT_SECRET,
+        {
+            issuer: INTERNAL_ISSUER,
+            audience: INTERNAL_AUDIENCE,
+            expiresIn: "60s"
+        }
+    );
+}
+
 function verifyInternalServiceToken(token) {
     return jwt.verify(token, ADMIN_JWT_SECRET, {
         issuer: INTERNAL_ISSUERS,
@@ -43,5 +60,6 @@ module.exports = {
     verifyToken,
     generateAdminToken,
     verifyAdminToken,
+    signInternalServiceToken,
     verifyInternalServiceToken
 };

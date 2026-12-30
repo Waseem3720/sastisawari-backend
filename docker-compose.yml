@@ -43,6 +43,7 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD}
       PGDATABASE: sastisawari_identity_db
       PAYMENT_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/sastisawari_payment_db
+      LOCATION_SERVICE_URL: http://location-service:5003
       JWT_SECRET: ${JWT_SECRET}
       JWT_EXPIRES: ${JWT_EXPIRES}
       ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET}
