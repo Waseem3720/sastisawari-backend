@@ -316,6 +316,10 @@ const AuthController = {
                 }
             }
 
+            if (target_role === "passenger") {
+                await DriverModel.forceOffline(user.id);
+            }
+
             const updated = await UserModel.updateRole(user.id, target_role);
 
             // Re-issue token with updated role
@@ -331,6 +335,16 @@ const AuthController = {
                 primary_role: updated.primary_role,
                 is_driver_verified: updated.is_driver_verified
             });
+        } catch (err) {
+            return error(res, err.message, 500);
+        }
+    },
+
+    // POST /api/v1/auth/logout — marks driver offline in Identity & Location services before client clears JWT
+    async logout(req, res) {
+        try {
+            await DriverModel.forceOffline(req.user.id);
+            return success(res, "Signed out cleanly", { is_online: false });
         } catch (err) {
             return error(res, err.message, 500);
         }

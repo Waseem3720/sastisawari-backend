@@ -285,9 +285,22 @@ const DriverModel = {
         );
         const updated = res.rows[0];
         if (updated) {
-            void syncDriverOnlineLocation(userId, Boolean(updated.is_online));
+            await syncDriverOnlineLocation(userId, Boolean(updated.is_online));
         }
         return updated;
+    },
+
+    async forceOffline(userId) {
+        if (!userId) return null;
+        const res = await db.query(
+            `UPDATE driver_profiles
+             SET is_online = FALSE, updated_at = CURRENT_TIMESTAMP
+             WHERE user_id = $1 AND is_online = TRUE
+             RETURNING *`,
+            [userId]
+        );
+        await syncDriverOnlineLocation(userId, false);
+        return res.rows[0] || null;
     },
 
     async updateApprovalStatus(driverProfileId, { status, rejection_reason = null, adminId = null }) {
